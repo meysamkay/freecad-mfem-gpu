@@ -1,0 +1,107 @@
+{
+  "cpu": {
+    "patch": {
+      "max_displacement_error_mm": 5.517808432387028e-14,
+      "wall_seconds": 0.000590381,
+      "tangent_relative_error": 1.819710293678473e-10
+    },
+    "tension": {
+      "max_displacement_error_mm": 1.9068080447937064e-14,
+      "reaction_N": 174.9291473962209,
+      "analytic_reaction_N": 174.9291473962411,
+      "wall_seconds": 0.002014268,
+      "tangent_relative_error": 1.0852644982895876e-10
+    },
+    "contact": {
+      "penetration_mm": 0.0010744947236024274,
+      "analytic_penetration_mm": 0.0010744947236023578,
+      "balance_error_N": 9.038103598868474e-12,
+      "contact_force_N": 107.44947236022759,
+      "wall_seconds": 0.001508858,
+      "tangent_relative_error": 2.8151912008814963e-11
+    },
+    "small_strain": {
+      "reaction_N": 0.00099999920230213,
+      "linear_limit_N": 0.001
+    },
+    "rigid_rotation": {
+      "max_stress_MPa": 5.100294426359186e-13
+    },
+    "force_control": {
+      "max_displacement_error_mm": 4.837241718291807e-13
+    },
+    "penalty_sweep": {
+      "penalties_N_per_mm3": [
+        10000.0,
+        100000.0,
+        1000000.0
+      ],
+      "penetrations_mm": [
+        0.009729058521880536,
+        0.0010744947236024274,
+        0.00010859344254912928
+      ]
+    },
+    "failures": {
+      "bad-version": "Unsupported schema_version",
+      "bad-device": "Device must be cpu or cuda",
+      "bad-material": "Require E>0 and -1<nu<0.49 (no incompressible formulation)",
+      "nonconvergence": "Newton iteration limit reached; results not accepted",
+      "bad-node": "Index out of range"
+    }
+  },
+  "cuda": {
+    "patch": {
+      "max_displacement_error_mm": 5.520583989948591e-14,
+      "wall_seconds": 0.153562338,
+      "tangent_relative_error": 5.791217529462626e-11,
+      "cpu_gpu_max_difference_mm": 2.7755575615628914e-17
+    },
+    "tension": {
+      "max_displacement_error_mm": 1.9088897129648785e-14,
+      "reaction_N": 174.92914739622094,
+      "analytic_reaction_N": 174.9291473962411,
+      "wall_seconds": 0.106319718,
+      "tangent_relative_error": 1.299474371144011e-10,
+      "cpu_gpu_max_difference_mm": 8.326672684688674e-17
+    },
+    "contact": {
+      "penetration_mm": 0.0010744947236024296,
+      "analytic_penetration_mm": 0.0010744947236023578,
+      "balance_error_N": 9.677592061052565e-12,
+      "contact_force_N": 107.44947236022684,
+      "wall_seconds": 0.116194602,
+      "tangent_relative_error": 2.4931877710935957e-11,
+      "cpu_gpu_max_difference_mm": 6.800116025829084e-16
+    },
+    "small_strain": {
+      "reaction_N": 0.000999999202270816,
+      "linear_limit_N": 0.001
+    },
+    "rigid_rotation": {
+      "max_stress_MPa": 4.966207544972997e-13
+    },
+    "force_control": {
+      "max_displacement_error_mm": 4.838074385560276e-13
+    },
+    "penalty_sweep": {
+      "penalties_N_per_mm3": [
+        10000.0,
+        100000.0,
+        1000000.0
+      ],
+      "penetrations_mm": [
+        0.009729058521880446,
+        0.0010744947236024296,
+        0.00010859344254912924
+      ]
+    },
+    "failures": {
+      "bad-version": "Unsupported schema_version",
+      "bad-device": "Device must be cpu or cuda",
+      "bad-material": "Require E>0 and -1<nu<0.49 (no incompressible formulation)",
+      "nonconvergence": "Newton iteration limit reached; results not accepted",
+      "bad-node": "Index out of range"
+    }
+  }
+}

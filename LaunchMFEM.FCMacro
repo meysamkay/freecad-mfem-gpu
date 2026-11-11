@@ -1,0 +1,9 @@
+# Run this macro from the project directory; no global installation needed.
+import sys
+from pathlib import Path
+project=Path(globals().get('__file__', '/home/meysam/Work/freecad-mfem-gpu/LaunchMFEM.FCMacro')).resolve().parent
+sys.path.insert(0,str(project/'addon'))
+from mfem_freecad.gui import register, SolverPanel
+from mfem_freecad.example import create
+register()
+FreeCADGui.Control.showDialog(SolverPanel(create()))

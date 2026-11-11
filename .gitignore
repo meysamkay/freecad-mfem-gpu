@@ -1,0 +1,7 @@
+deps/
+build-*/
+__pycache__/
+*.pyc
+results/
+*.FCStd1
+dist/

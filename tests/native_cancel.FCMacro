@@ -1,0 +1,38 @@
+import sys, json, traceback
+from pathlib import Path
+root=Path('/home/meysam/Work/freecad-mfem-gpu')
+sys.path.insert(0,str(root/'addon'))
+from mfem_freecad.example import create
+from mfem_freecad.gui import SolverPanel,register
+from PySide import QtCore,QtGui
+import FreeCADGui as Gui
+register()
+exec((root/'addon/InitGui.py').read_text())
+Gui.activateWorkbench('MFEMWorkbench')
+solver=create()
+panel=SolverPanel(solver)
+panel.exe.setText(str(root/'build-cuda/mfem-solid'))
+panel.device.setCurrentText('cuda')
+panel.steps.setValue(10000)
+panel.folder.setText(str(root/'results/native-cancel'))
+Gui.Control.showDialog(panel)
+def complete(*args):
+    try:
+        report=dict(progress=panel.progress.value(),result=solver.LastResult,log=panel.log.toPlainText())
+        (root/'results/native-cancel-report.json').write_text(json.dumps(report,indent=2))
+        solver.Document.saveAs(str(root/'results/native-cancel.FCStd'))
+        Gui.getMainWindow().resize(1500,1050)
+        Gui.getMainWindow().grab().save(str(root/'results/cancel-panel.png'))
+        Gui.Control.closeDialog()
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+        Gui.activeDocument().activeView().saveImage(str(root/'results/cancel-viewport.png'),1000,800,'White')
+        App.closeDocument(solver.Document.Name)
+    except Exception:
+        (root/'results/native-cancel-error.txt').write_text(traceback.format_exc())
+    QtCore.QTimer.singleShot(500,Gui.getMainWindow().close)
+def start():
+    panel.start()
+    panel.process.finished.connect(complete)
+    QtCore.QTimer.singleShot(200,panel.stop)
+QtCore.QTimer.singleShot(1000,start)
