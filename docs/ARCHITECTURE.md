@@ -43,7 +43,7 @@ reported as accepted. Failure currently returns an error without restart data.
 
 ## Contact
 
-Only one fixed infinite rigid plane is supported. Its normalized normal n points
+Rigid-support mode uses one fixed infinite plane. Its normalized normal n points
 into the admissible half-space `n dot x >= offset`. Candidate exterior face nodes
 are chosen explicitly. Analytic node-to-plane gap evaluation is the entire search:
 
@@ -59,8 +59,23 @@ residual. Thus support + contact + applied forces should balance globally.
 Penalty has units N/mm^3, force N, coordinates mm, and material stress MPa.
 Finite penetration is inherent: refine mesh and sweep penalty, checking reaction
 and penetration. This is a nodal penalty method, not mortar, complementarity-exact
-or deformable-body contact. Friction, curved rigid surfaces, self-contact and
+contact. Friction, curved rigid surfaces, self-contact and
 moving planes are unsupported.
+
+Deformable mode adds a four-node contact stencil: a slave node and the three
+nodes of its projected reference master triangle. With fixed barycentric weights,
+`g = g0 + n dot (u_slave - sum(w_a*u_master_a))`. The energy has the same penalty
+form; its derivatives apply equal/opposite normal forces and a symmetric tangent
+to both bodies. `solver/deformable_contact.hpp` supplies CPU/CUDA assembly and
+checks at each converged step. The contact operator is assembled before
+Dirichlet elimination, including master/slave cross-coupling in tangent products.
+The master reaction is internal and cancels the slave reaction in global balance.
+
+The exporter constructs reference projections on planar parallel exterior faces;
+the C++ solver checks exterior master triangles and disconnected components.
+There is no sliding search or normal update. One pair, one homogeneous material,
+small sliding (10% of triangle altitude) and rotations up to 5° are supported.
+See [Deformable contact](DEFORMABLE_CONTACT.md) for assumptions and validation.
 
 ## Host work and output
 

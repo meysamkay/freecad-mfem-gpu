@@ -1,0 +1,36 @@
+import sys, traceback, json
+from pathlib import Path
+import FreeCAD as App, FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+root=Path('/home/meysam/Work/freecad-mfem-gpu')
+sys.path.insert(0,str(root/'addon'))
+def test():
+    try:
+        from mfem_freecad.integration import register, _extend_menu
+        register()
+        # System VTK optional NumPy overrides currently fail with KeyError float32.
+        # Disable only that optional registration in this isolated test process.
+        import vtkmodules
+        vtkmodules.MODULE_MAPPER.pop('vtkCommonCore', None)
+        Gui.activateWorkbench('FemWorkbench')
+        _extend_menu()
+        menus=[(m.title(),[(a.text(),a.objectName()) for a in m.actions()]) for m in Gui.getMainWindow().menuBar().findChildren(QtWidgets.QMenu)]
+        (root/'results/registration-menus.json').write_text(json.dumps(menus,indent=2))
+        assert any(any(n=='FEM_SolverMFEM' for t,n in actions) for title,actions in menus)
+        import ObjectsFem, FemGui
+        d=App.newDocument('RegistrationTest')
+        other=ObjectsFem.makeAnalysis(d,'Other')
+        active=ObjectsFem.makeAnalysis(d,'Active')
+        FemGui.setActiveAnalysis(active)
+        Gui.runCommand('FEM_SolverMFEM')
+        solver=d.getObject('SolverMFEM')
+        assert solver in active.Group and solver not in other.Group
+        Gui.activeDocument().setEdit(solver.Name)
+        assert Gui.Control.activeDialog()
+        Gui.activeDocument().resetEdit()
+        App.closeDocument(d.Name)
+        (root/'results/registration-report.txt').write_text('PASS: native solver menu, active analysis, standard edit control')
+    except Exception:
+        (root/'results/registration-report.txt').write_text(traceback.format_exc())
+    QtCore.QTimer.singleShot(100,Gui.getMainWindow().close)
+QtCore.QTimer.singleShot(1500,test)

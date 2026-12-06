@@ -5,7 +5,24 @@
 #include <mfem.hpp>
 #include <general/forall.hpp>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
+#include "checkpoint.hpp"
+#include "increment_state.hpp"
+#include "job_reader.hpp"
+#include "linear_solver.hpp"
+#include "load_steps.hpp"
+#include "newton_cutback.hpp"
+#include "tet4_surface_contact.hpp"
+#include "tet10_cpu_solve.hpp"
+#include "tet10_nonlinear_solve.hpp"
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+#include "tet10_contact_coulomb_cuda.cuh"
+#include "tet10_contact_normal_cuda.cuh"
+static constexpr bool tet10_cuda_normal_compiled = true;
+#else
+static constexpr bool tet10_cuda_normal_compiled = false;
+#endif
 using namespace mfem;
 using json = nlohmann::json;
 static volatile std::sig_atomic_t cancelled = 0.0;
@@ -14,6 +31,19 @@ static void require(bool ok, const std::string &s) {
   if (!ok)
     throw std::runtime_error(s);
 }
+#if defined(MFEM_USE_HIP) && (defined(__HIPCC__) || defined(__HIP__))
+#define MFG_HIP_BASELINE 1
+static void verify_hip_action(const Vector &result, const char *stage) {
+  const std::string prefix = std::string("HIP ") + stage;
+  require(hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess,
+          prefix + " kernel execution failed");
+  require(result.GetMemory().DeviceIsValid(), prefix + " has no current device result");
+  hipPointerAttribute_t attributes{};
+  require(hipPointerGetAttributes(&attributes, result.Read()) == hipSuccess &&
+              attributes.type == hipMemoryTypeDevice,
+          prefix + " result is not device resident");
+}
+#endif
 static double number(const json &j) {
   require(j.is_number(), "Expected a number");
   double x = j.get<double>();
@@ -41,7 +71,11 @@ MFEM_HOST_DEVICE inline double inverse(const double *f, double *b) {
   b[8] = (f[0] * f[4] - f[1] * f[3]) * t;
   return d;
 }
+#include "deformable_contact.hpp"
+
 struct Solid : Operator {
+  DeformableContact contact_pair;
+  Tet4SurfaceContact surface_contact;
   int ne, nn;
   double mu, lam;
   Array<int> conn, fixed;
@@ -49,8 +83,9 @@ struct Solid : Operator {
   mutable Vector invF, q, det, stress;
   double normal[3] = {0, 0, 1}, offset = 0, penalty = 0.0;
   mutable Vector state;
-  Solid(const json &j)
-      : Operator(3 * int(j.at("nodes").size())), ne(j.at("elements").size()),
+  mutable bool tangent_applied = false;
+  Solid(const json &j, const job_reader::Job &job, bool cuda)
+      : Operator(3 * int(j.at("nodes").size())), surface_contact(job, cuda), ne(job.elements.size()),
         nn(j.at("nodes").size()), conn(4 * ne), fixed(height), grad(12 * ne), vol(ne),
         coords(height), force(height), bc(height), area(nn), invF(9 * ne), q(ne), det(ne),
         stress(9 * ne), state(height) {
@@ -80,11 +115,12 @@ struct Solid : Operator {
       mesh.AddVertex(p);
     }
     for (int e = 0; e < ne; e++) {
-      require(j["elements"][e].size() == 4, "Only four-node tetrahedra supported");
+      const auto &nodes = job.elements[e].nodes;
+      require(nodes.size() == 4, "Only four-node tetrahedra supported");
       int ids[4];
       std::set<int> s;
       for (int a = 0; a < 4; a++) {
-        ids[a] = conn[4 * e + a] = index(j["elements"][e][a], nn);
+        ids[a] = conn[4 * e + a] = index(nodes[a], nn);
         s.insert(ids[a]);
       }
       require(s.size() == 4, "Repeated element node");
@@ -123,7 +159,8 @@ struct Solid : Operator {
         int n = index(b.at("node"), nn), c = index(b.at("component"), 3);
         force[3 * n + c] += number(b.at("value"));
       }
-    if (j.contains("contact")) {
+    if (j.contains("contact") && !surface_contact.enabled() &&
+        j["contact"].value("type", "") != "deformable_small_sliding") {
       auto c = j["contact"];
       require(c.value("type", "") == "rigid_plane", "Only rigid_plane contact supported");
       require(c.at("normal").size() == 3, "Plane normal needs three components");
@@ -147,8 +184,10 @@ struct Solid : Operator {
         require(area[n] > 0, "Contact nodal area must be positive");
       }
     }
+    contact_pair.init(j, coords, nn);
   }
   void cache(const Vector &u) const {
+    surface_contact.invalidate();
     state = u;
     const auto U = u.Read(), G = grad.Read();
     const auto C = conn.Read();
@@ -201,12 +240,16 @@ struct Solid : Operator {
       for (int i = 0; i < 3; i++) {
         int d = 3 * n + i;
         R[d] += k * A[n] * (gap < 0 ? gap : 0) * norm[i] - load * L[d];
-        if (constrain && F[d])
-          R[d] = 0;
+
       }
     });
+    contact_pair.add(r, state, 0, fixed);
+    surface_contact.residual(coords, state, r);
+    R = r.ReadWrite();
+    if (constrain) forall(height, [=] MFEM_HOST_DEVICE(int d) { if (F[d]) R[d] = 0; });
   }
   void Mult(const Vector &x, Vector &y) const override {
+    tangent_applied = true;
     y = 0.0;
     auto Y = y.ReadWrite();
     const auto Z = x.Read(), G = grad.Read(), V = vol.Read(), B = invF.Read(), Q = q.Read(),
@@ -253,10 +296,13 @@ struct Solid : Operator {
       for (int i = 0; i < 3; i++) {
         int d = 3 * n + i;
         Y[d] += gap < 0 ? k * A[n] * dot * norm[i] : 0;
-        if (F[d])
-          Y[d] = Z[d];
+
       }
     });
+    contact_pair.add(y, state, 1, fixed, &x);
+    surface_contact.tangent(coords, state, x, fixed, y);
+    Y = y.ReadWrite();
+    forall(height, [=] MFEM_HOST_DEVICE(int d) { if (F[d]) Y[d] = Z[d]; });
   }
   void diagonal(Vector &d) const {
     d = 0.0;
@@ -284,9 +330,12 @@ struct Solid : Operator {
       for (int i = 0; i < 3; i++) {
         int a = 3 * n + i;
         D[a] += gap < 0 ? k * A[n] * norm[i] * norm[i] : 0;
-        D[a] = F[a] ? 1 : (D[a] > 1e-20 ? D[a] : 1);
+
       }
     });
+    contact_pair.add(d, state, 2, fixed);
+    D = d.ReadWrite();
+    forall(height, [=] MFEM_HOST_DEVICE(int a) { D[a] = F[a] ? 1 : (D[a] > 1e-20 ? D[a] : 1); });
   }
   void prescribe(Vector &u, double t) const {
     auto U = u.ReadWrite();
@@ -311,44 +360,177 @@ struct Jacobi : Solver {
     forall(height, [=] MFEM_HOST_DEVICE(int i) { Y[i] = X[i] / D[i]; });
   }
 };
+static void write_result(const std::string &output, const json &result) {
+  std::ofstream result_file(output);
+  result_file << result.dump(2) << '\n';
+  result_file.flush();
+  require(bool(result_file), "Cannot write result file: " + output);
+}
+
 int main(int argc, char **argv) {
   json out;
   std::string output;
+  int result_schema = 1;
   auto start = std::chrono::steady_clock::now();
   try {
     if (argc == 2 && std::string(argv[1]) == "--capabilities") {
+#ifdef MFEM_USE_CUDA
+      constexpr bool cuda_compiled = true;
+      int device_count = 0;
+      const auto discovery = cudaGetDeviceCount(&device_count);
+      auto cuda_devices = json::array();
+      if (discovery == cudaSuccess)
+        for (int device = 0; device < device_count; ++device) {
+          cudaDeviceProp properties{};
+          if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
+            cuda_devices.push_back(properties.major * 10 + properties.minor);
+        }
+      const char *cuda_status = cudaGetErrorName(discovery);
+#else
+      constexpr bool cuda_compiled = false;
+      const auto cuda_devices = json::array();
+      const char *cuda_status = "not_compiled";
+#endif
+#ifdef MFG_HIP_BASELINE
+      constexpr bool hip_compiled = true;
+#else
+      constexpr bool hip_compiled = false;
+#endif
+      const auto hybrid_cuda_compiled = [cuda_compiled](job_reader::ElementType type) {
+        return cuda_compiled && !job_reader::requires_assembled_cpu(type);
+      };
       std::cout << json{{"schema_version", 1},
                         {"mfem_version", MFEM_VERSION_STRING},
                         {"cpu", true},
-                        {"cuda_compiled",
-#ifdef MFEM_USE_CUDA
-                         true
-#else
-                         false
-#endif
-                        },
+                        {"cuda_compiled", cuda_compiled},
+                        {"cuda_device_architectures", cuda_devices},
+                        {"cuda_discovery", cuda_status},
+                        {"hip_tet4_baseline_compiled", hip_compiled},
                         {"elements", "tet4"},
+                        {"tet10_cpu", true},
+                        {"hex8_cpu", true},
+                        {"hex27_cpu", true},
+                        {"wedge6_cpu", true},
+                        {"pyramid5_cpu", true},
+                        {"mixed_linear_cpu", true},
+                        {"wedge6_cuda_compiled", hybrid_cuda_compiled(job_reader::ElementType::wedge6)},
+                        {"pyramid5_cuda_compiled", hybrid_cuda_compiled(job_reader::ElementType::pyramid5)},
+                        {"mixed_linear_cuda_compiled", hybrid_cuda_compiled(job_reader::ElementType::mixed)},
+                        {"tet10_cuda_compiled", cuda_compiled},
+                        {"hex8_cuda_compiled", cuda_compiled},
+                        {"hex27_cuda_compiled", cuda_compiled},
                         {"material", "compressible_neo_hookean"},
-                        {"contact", "frictionless_rigid_plane"}}
+                        {"contact", "frictionless_rigid_plane"},
+                        {"contact_types", {"rigid_plane", "deformable_small_sliding"}},
+                        {"tet4_surface_pairs_cpu", true},
+                        {"tet10_nonlinear_neo_hookean_cpu", true},
+                        {"tet10_nonlinear_neo_hookean_cuda_bulk_compiled", cuda_compiled},
+                        {"tet10_curved_normal_cuda_compiled", tet10_cuda_normal_compiled},
+                        {"tet10_curved_coulomb_cuda_compiled", tet10_cuda_normal_compiled},
+                        {"tet10_curved_contact_cpu", true},
+                        {"tet4_surface_pairs_cuda_coulomb_compiled", Tet4SurfaceContact::cuda_batch_compiled}}
                        .dump(2)
                 << std::endl;
       return 0;
     }
-    require(argc == 3, "Usage: mfem-solid job.json result.json | --capabilities");
-    output = argv[2];
-    std::ifstream f(argv[1]);
+    const bool check_restart = argc > 1 && std::string(argv[1]) == "--check-restart";
+    require(check_restart ? argc == 4 : argc == 3 || argc == 5 || argc == 7,
+            "Usage: mfem-solid job.json result.json [--checkpoint path] [--restart path] | "
+            "--check-restart job.json checkpoint.json | --capabilities");
+    const std::string input_path = check_restart ? argv[2] : argv[1];
+    std::filesystem::path checkpoint_path, restart_path;
+    if (!check_restart) {
+      for (int i = 3; i < argc; i += 2) {
+        const std::string option = argv[i];
+        require(*argv[i + 1] != '\0', "Checkpoint and restart paths must be nonempty");
+        if (option == "--checkpoint" && checkpoint_path.empty())
+          checkpoint_path = argv[i + 1];
+        else if (option == "--restart" && restart_path.empty())
+          restart_path = argv[i + 1];
+        else
+          throw std::runtime_error("Unknown or repeated checkpoint option: " + option);
+      }
+      const auto canonical = [](const std::filesystem::path &path) {
+        return std::filesystem::weakly_canonical(std::filesystem::absolute(path));
+      };
+      for (const auto &path : {checkpoint_path, restart_path}) {
+        if (path.empty())
+          continue;
+        const auto target = canonical(path);
+        require(target != canonical(input_path) && target != canonical(argv[2]),
+                "Checkpoint or restart path must differ from the input and result paths");
+      }
+      output = argv[2];
+    }
+    std::ifstream f(input_path);
     require(bool(f), "Cannot open input job");
-    json j;
-    f >> j;
-    require(j.at("schema_version") == 1, "Unsupported schema_version");
-    require(j.at("units") == "mm_N_MPa", "Units must be mm_N_MPa");
+    json input;
+    f >> input;
+    if (input.contains("schema_version") && input.at("schema_version") == 2)
+      result_schema = 2;
+    const auto job = job_reader::read(std::move(input));
+    const auto &j = job.input;
     std::string backend = j.value("device", "cpu");
-    require(backend == "cpu" || backend == "cuda", "Device must be cpu or cuda");
+    require(backend == "cpu" || backend == "cuda" || backend == "hip", "Device must be cpu, cuda or hip");
+    const bool hip = backend == "hip";
+    if (hip) {
+#ifdef MFG_HIP_BASELINE
+      require(job.element_type == job_reader::ElementType::tet4 && !job.surface_contact &&
+                  checkpoint_path.empty() && restart_path.empty() && !check_restart &&
+                  !j.contains("load_steps") && !j.value("solver", json::object()).contains("adaptive"),
+              "HIP baseline supports fixed-step Tet4 with rigid-plane or small-sliding contact");
+      int count = 0;
+      const auto status = hipGetDeviceCount(&count);
+      require(status == hipSuccess && count > 0,
+              std::string("HIP requested but no usable HIP device/driver was found. ") +
+                  hipGetErrorString(status) + ", visible devices=" + std::to_string(count));
+#else
+      throw std::runtime_error("This executable was built without HIP; use cpu or rebuild");
+#endif
+    }
+    const bool nonlinear_tet10 = job_reader::nonlinear_neo_hookean(job);
+    if (j.contains("thermal_expansion"))
+      require(job.element_type == job_reader::ElementType::tet10 && !nonlinear_tet10 &&
+                  backend == "cpu",
+              "thermal_expansion requires a linear Tet10 CPU job");
+    if (!checkpoint_path.empty() || !restart_path.empty() || check_restart)
+      require(job.element_type == job_reader::ElementType::tet4 || nonlinear_tet10,
+              "Checkpoints require the nonlinear Tet4 solver (schema_version 1)");
+    if (check_restart) {
+      const auto increments = load_steps::schedule(j, j.value("solver", json::object()));
+      auto metadata = checkpoint::validate(argv[3], checkpoint::Fingerprint(j), increments);
+      if (metadata.at("checkpoint_version") == checkpoint::snapshot_version) {
+        if (nonlinear_tet10)
+          tet10::neo_hookean::restart_values(job, metadata, increments);
+        else {
+          checkpoint::validate_state(metadata, 3 * j.at("nodes").size(), increments, j.contains("load_steps"));
+          tet4_friction::restore_checkpoint(metadata, job.surface_contact);
+        }
+        metadata.erase("displacement");
+        metadata.erase("history");
+        metadata.erase("accepted_subincrements");
+        metadata.erase("contact_friction");
+      }
+      metadata["status"] = "compatible";
+      std::cout << metadata.dump(2) << std::endl;
+      return 0;
+    }
+    if (job.element_type != job_reader::ElementType::tet4 && !nonlinear_tet10)
+      require(!j.contains("load_steps"), "load_steps requires the nonlinear Tet4 solver (schema_version 1)");
+    if (job_reader::requires_assembled_cpu(job.element_type))
+      require(backend == "cpu", job_reader::cpu_only_hybrid_message);
 #ifndef MFEM_USE_CUDA
     require(backend != "cuda", "This executable was built without CUDA; use cpu or rebuild");
 #endif
+    const bool cuda = backend == "cuda";
+    if (cuda && job.surface_contact && job.element_type == job_reader::ElementType::tet4)
+      require(Tet4SurfaceContact::cuda_batch_compiled, "Tet4 CUDA surface pairs require the CUDA batch build");
+    if (cuda && nonlinear_tet10 && job.surface_contact) {
+      require(tet10_cuda_normal_compiled, "Tet10 CUDA surface pairs require the CUDA normal contact build");
+      tet10::curved_contact::validate_cuda_normal(*job.surface_contact);
+    }
 #ifdef MFEM_USE_CUDA
-    if (backend == "cuda") {
+    if (cuda) {
       int count = 0;
       auto code = cudaGetDeviceCount(&count);
       require(code == cudaSuccess && count > 0,
@@ -356,83 +538,314 @@ int main(int argc, char **argv) {
     }
 #endif
     Device device(backend.c_str());
+    require(!cuda || Device::Allows(Backend::CUDA), "Native CUDA backend was not enabled");
+    require(hip == Device::Allows(Backend::HIP), "MFEM HIP configuration differs from the requested backend");
+    if (job.element_type != job_reader::ElementType::tet4) {
+      signal(SIGTERM, interrupt);
+      signal(SIGINT, interrupt);
+      if (nonlinear_tet10) {
+        std::unique_ptr<tet10::curved_contact::NormalAssembly> normal;
+        std::unique_ptr<tet10::curved_contact::CoulombAssembly> coulomb;
+#if defined(MFEM_USE_CUDA) && defined(__CUDACC__)
+        if (cuda && job.surface_contact)
+          normal = std::make_unique<tet10::curved_contact::CudaNormalAssembly>(
+              *job.surface_contact, tet10::dof_count(job) / 3);
+        if (cuda && tet10::curved_contact::friction_enabled(job.surface_contact))
+          coulomb = std::make_unique<tet10::curved_contact::CudaCoulombAssembly>();
+#endif
+        out = tet10::neo_hookean::solve_nonlinear(job, cancelled, checkpoint_path, restart_path,
+                                                 cuda, normal.get(), coulomb.get());
+      } else
+        out = tet10::solve(job, cancelled, backend == "cuda", input_path);
+      out["wall_seconds"] =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      write_result(output, out);
+      return 0;
+    }
     device.Print();
     signal(SIGTERM, interrupt);
     signal(SIGINT, interrupt);
-    Solid s(j);
+    Solid s(j, job, cuda);
     auto settings = j.value("solver", json::object());
-    int steps = settings.value("steps", 10), maxit = settings.value("max_newton", 30),
+    const auto method = linear_solve::parse_method(
+        settings.value("linear_method", s.surface_contact.enabled() ? "gmres" : "cg"));
+    require(!s.surface_contact.enabled() || method == linear_solve::Method::gmres,
+            "surface_pairs contact requires solver.linear_method gmres");
+    const bool use_jacobi = method == linear_solve::Method::cg;
+    int maxit = settings.value("max_newton", 30),
         maxlin = settings.value("max_linear", 1000);
     double rtol = settings.value("relative_tolerance", 1e-8),
            atol = settings.value("absolute_tolerance", 1e-9);
-    require(steps > 0 && steps <= 10000 && maxit > 0 && maxlin > 0 && rtol > 0 && rtol < 1 &&
-                atol > 0,
+    require(maxit > 0 && maxlin > 0 && rtol > 0 && rtol < 1 && atol > 0,
             "Invalid solver settings");
-    Vector u(s.Height()), r(s.Height()), du(s.Height()), trial(s.Height()), rr(s.Height());
-    for (auto v : {&u, &r, &du, &trial, &rr})
-      v->UseDevice(true);
-    u = 0.0;
-    json hist = json::array();
-    for (int step = 1; step <= steps; step++) {
-      double t = double(step) / steps;
-      s.prescribe(u, t);
-      s.cache(u);
-      require(s.minJ() > 1e-8, "Prescribed increment inverted an element; increase steps");
-      s.residual(r, t);
-      double initial = r.Norml2(), tol = atol + rtol * initial;
-      bool done = false;
-      for (int it = 0; it <= maxit; it++) {
-        require(!cancelled, "Cancelled");
-        double norm = r.Norml2();
-        json h = {{"step", step},
-                  {"steps", steps},
-                  {"iteration", it},
-                  {"residual_N", norm},
-                  {"min_J", s.minJ()}};
-        hist.push_back(h);
-        std::cout << h.dump() << std::endl;
-        require(std::isfinite(norm), "Non-finite residual");
-        if (norm <= tol) {
-          done = true;
-          break;
-        }
-        if (it == maxit)
-          break;
-        Jacobi pre(s);
-        CGSolver cg;
-        cg.SetOperator(s);
-        cg.SetPreconditioner(pre);
-        cg.SetRelTol(1e-9);
-        cg.SetAbsTol(1e-13);
-        cg.SetMaxIter(maxlin);
-        cg.SetPrintLevel(-1);
-        du = 0.0;
-        r.Neg();
-        cg.Mult(r, du);
-        r.Neg();
-        require(cg.GetConverged(),
-                "Linear solve failed; check rigid modes, mesh, penalty or use smaller increments");
-        bool accepted = false;
-        double alpha = 1;
-        for (int ls = 0; ls < 24; ls++, alpha *= 0.5) {
-          add(u, alpha, du, trial);
-          s.cache(trial);
-          if (s.minJ() <= 1e-8)
-            continue;
-          s.residual(rr, t);
-          if (rr.Norml2() <= (1 - 1e-4 * alpha) * norm) {
-            u = trial;
-            r = rr;
-            accepted = true;
-            break;
-          }
-        }
-        require(accepted, "Newton line search failed; reduce load increment or check constraints");
-      }
-      require(done, "Newton iteration limit reached; results not accepted");
+    struct CorrectionTolerances {
+      double displacement_mm, work_N_mm;
+    };
+    std::optional<CorrectionTolerances> correction_tolerances;
+    if (settings.contains("convergence")) {
+      const auto &criteria = settings.at("convergence");
+      require(criteria.is_object(), "solver.convergence must be an object");
+      correction_tolerances = CorrectionTolerances{number(criteria.at("displacement_tolerance_mm")),
+                                                   number(criteria.at("energy_tolerance_N_mm"))};
+      require(correction_tolerances->displacement_mm > 0 && correction_tolerances->work_N_mm > 0,
+              "Displacement and energy convergence tolerances must be positive");
     }
+    const auto cutback_setting = settings.value("max_cutbacks", json(0));
+    require(job_reader::is_nonnegative_integer(cutback_setting) &&
+                cutback_setting.get<std::uint64_t>() <= std::numeric_limits<int>::max(),
+            "solver.max_cutbacks must be a nonnegative integer in range");
+    const int max_cutbacks = cutback_setting.get<int>();
+    std::optional<nonlinear::IncrementBounds> bounds;
+    if (settings.contains("adaptive")) {
+      const auto &adaptive = settings.at("adaptive");
+      require(adaptive.is_object(), "solver.adaptive must be an object");
+      bounds = nonlinear::IncrementBounds{number(adaptive.at("min_increment")),
+                                          number(adaptive.at("max_increment")),
+                                          number(adaptive.at("growth_factor"))};
+      require(bounds->minimum > 0 && bounds->minimum <= bounds->maximum && bounds->maximum <= 1 &&
+                  bounds->growth >= 1,
+              "solver.adaptive requires 0 < min_increment <= max_increment <= 1 and growth_factor >= 1");
+    }
+    const bool use_subincrements = max_cutbacks || bounds.has_value();
+    std::vector<load_steps::Curve> curves;
+    const auto schedule = load_steps::schedule(j, settings, use_subincrements ? &curves : nullptr);
+    std::optional<checkpoint::Fingerprint> fingerprint;
+    if (!checkpoint_path.empty() || !restart_path.empty())
+      fingerprint.emplace(j);
+    const int steps = static_cast<int>(schedule.size());
+    const bool explicit_steps = j.contains("load_steps");
+    nonlinear::IncrementState state(s.Height());
+    Vector r(s.Height()), du(s.Height()), candidate(s.Height()), rr(s.Height());
+    for (auto v : {&r, &du, &candidate, &rr})
+      v->UseDevice(true);
+    json hist = json::array();
+    bool krylov_ran = false;
+    if (!restart_path.empty()) {
+      auto restored = checkpoint::validate(restart_path, *fingerprint, schedule);
+      const auto values = checkpoint::validate_state(restored, s.Height(), schedule, explicit_steps);
+      const double factor = restored.at("load_factor").get<double>();
+      const auto *fixed = s.fixed.HostRead();
+      const auto *bc = s.bc.HostRead();
+      for (int i = 0; i < s.Height(); ++i)
+        require(!fixed[i] || values[i] == factor * bc[i],
+                "Checkpoint displacement does not satisfy prescribed DOFs");
+      state.restore(restored.at("accepted_increments").get<int>(), factor, values);
+      s.surface_contact.restore_checkpoint(restored);
+      s.cache(state.displacement());
+      require(s.minJ() > 1e-8, "Checkpoint displacement inverted an element");
+      if (s.contact_pair.count)
+        s.contact_pair.diagnostics(state.displacement(), s.coords);
+      hist = std::move(restored.at("history"));
+    }
+    while (state.accepted_increments() < steps) {
+      const int step = state.accepted_increments() + 1;
+      const auto &increment = schedule[step - 1];
+      const double factor = increment.factor;
+      const auto emit_increment = [&](const char *name, double fraction, double trial_factor,
+                                      const std::exception *error = nullptr) {
+        json event = {{"event", name}, {"step", step}, {"steps", steps},
+                      {"step_fraction", fraction}, {"trial_load_factor", trial_factor},
+                      {"accepted_increments", state.accepted_increments()},
+                      {"accepted_load_factor", state.load_factor()}};
+        if (error) {
+          const auto *failure = dynamic_cast<const nonlinear::NewtonFailure *>(error);
+          event["reason"] = failure ? nonlinear::name(failure->kind) : cancelled ? "cancelled" : "solve_failure";
+          event["message"] = error->what();
+        }
+        std::cout << event.dump() << std::endl;
+      };
+      json increment_history = json::array();
+      Tet4SurfaceContact::Increment contact_increment(s.surface_contact);
+      state.advance(s, factor, [&](Vector &u) {
+        using nonlinear::NewtonFailure;
+        using nonlinear::NewtonFailureKind;
+        const auto solve_attempt = [&](double fraction, double trial_factor) {
+          require(std::isfinite(trial_factor), "Interpolated cutback factor is out of range");
+          increment_history.clear();
+          require(!cancelled, "Cancelled");
+          s.prescribe(u, trial_factor);
+          s.cache(u);
+          if (!(s.minJ() > 1e-8))
+            throw NewtonFailure(NewtonFailureKind::geometry,
+                                "Prescribed increment inverted an element; increase steps");
+          s.residual(r, trial_factor);
+          double initial = r.Norml2(), tol = atol + rtol * initial;
+          const auto solve_correction = [&](double linear_absolute_tolerance) {
+            std::optional<Jacobi> pre;
+            auto solver = linear_solve::make_solver(method);
+            solver->SetOperator(s);
+            if (use_jacobi)
+              solver->SetPreconditioner(pre.emplace(s));
+            constexpr double linear_relative_tolerance = 1e-9;
+            solver->SetRelTol(linear_relative_tolerance);
+            solver->SetAbsTol(linear_absolute_tolerance);
+            solver->SetMaxIter(maxlin);
+            solver->SetPrintLevel(-1);
+            du = 0.0;
+            r.Neg();
+            solver->Mult(r, du);
+            krylov_ran = true;
+            r.Neg();
+            bool converged = solver->GetConverged();
+            if (converged && !use_jacobi) {
+              // Check the true residual of A du = -r after the Krylov recurrence.
+              s.Mult(du, rr);
+              rr += r;
+              const double threshold =
+                  std::max(linear_absolute_tolerance, linear_relative_tolerance * r.Norml2());
+              converged = rr.Norml2() <= threshold;
+            }
+            if (!converged)
+              throw NewtonFailure(NewtonFailureKind::linear_solve,
+                                  "Linear solve failed; check rigid modes, mesh, penalty or use smaller increments");
+          };
+          bool done = false;
+          for (int it = 0; it <= maxit; it++) {
+            require(!cancelled, "Cancelled");
+            double norm = r.Norml2();
+            json h = {{"step", step},
+                      {"steps", steps},
+                      {"iteration", it},
+                      {"residual_N", norm},
+                      {"min_J", s.minJ()}};
+            if (explicit_steps) {
+              h["load_step"] = increment.load_step;
+              h["increment"] = increment.increment;
+              h["step_fraction"] = fraction;
+              h["load_factor"] = trial_factor;
+            }
+            const bool force_met = std::isfinite(norm) && norm <= tol;
+            const bool check_correction = correction_tolerances && force_met;
+            bool correction_met = true;
+            if (correction_tolerances) {
+              h["convergence"] = {{"force_met", force_met}, {"force_tolerance_N", tol}};
+              if (check_correction) {
+                if (norm == 0)
+                  du = 0.0;
+                else
+                  solve_correction(0.0);
+                const double displacement = du.Norml2();
+                const double work = std::abs(r * du);
+                if (!std::isfinite(displacement) || !std::isfinite(work))
+                  throw NewtonFailure(NewtonFailureKind::residual, "Non-finite Newton correction or work");
+                const bool displacement_met = displacement <= correction_tolerances->displacement_mm;
+                const bool work_met = work <= correction_tolerances->work_N_mm;
+                correction_met = displacement_met && work_met;
+                auto &checks = h["convergence"];
+                checks["displacement_mm"] = displacement;
+                checks["displacement_met"] = displacement_met;
+                checks["energy_N_mm"] = work;
+                checks["energy_met"] = work_met;
+              }
+            }
+            if (s.surface_contact.enabled() && force_met && correction_met)
+              h["contact_interfaces"] = s.surface_contact.interfaces(s.coords, s.state);
+            if (!use_subincrements)
+              std::cout << h.dump() << std::endl;
+            increment_history.push_back(std::move(h));
+            if (!std::isfinite(norm))
+              throw NewtonFailure(NewtonFailureKind::residual, "Non-finite residual");
+            if (force_met && correction_met) {
+              done = true;
+              break;
+            }
+            if (it == maxit) {
+              if (check_correction)
+                throw NewtonFailure(NewtonFailureKind::iteration_limit,
+                                    "Newton iteration limit reached; displacement or energy convergence failed");
+              break;
+            }
+            if (!check_correction)
+              solve_correction(1e-13);
+            bool accepted = false;
+            double alpha = 1;
+            for (int ls = 0; ls < 24; ls++, alpha *= 0.5) {
+              add(u, alpha, du, candidate);
+              s.cache(candidate);
+              if (s.minJ() <= 1e-8)
+                continue;
+              s.residual(rr, trial_factor);
+              if (rr.Norml2() <= (1 - 1e-4 * alpha) * norm) {
+                u = candidate;
+                r = rr;
+                accepted = true;
+                break;
+              }
+            }
+            if (!accepted)
+              throw NewtonFailure(NewtonFailureKind::line_search,
+                                  "Newton line search failed; reduce load increment or check constraints");
+          }
+          if (!done)
+            throw NewtonFailure(NewtonFailureKind::iteration_limit,
+                                "Newton iteration limit reached; results not accepted");
+          if (s.contact_pair.count) s.contact_pair.diagnostics(u, s.coords);
+          require(!cancelled, "Cancelled");
+          s.surface_contact.accept_subincrement(s.coords, u);
+        };
+        const auto attempt = [&](double fraction) {
+          const double trial_factor = fraction == increment.fraction
+                                          ? factor
+                                          : load_steps::factor_at(curves[increment.load_step - 1], fraction);
+          try {
+            solve_attempt(fraction, trial_factor);
+          } catch (const std::exception &error) {
+            emit_increment("increment_rejected", fraction, trial_factor, &error);
+            throw;
+          }
+        };
+        if (use_subincrements) {
+          const double start = increment.increment == 1 ? 0.0 : schedule[step - 2].fraction;
+          const auto report = [&](NewtonFailureKind kind, double from, double target, double retry) {
+            if (s.surface_contact.enabled())
+              s.cache(u);
+            std::cout << "Newton cutback at increment " << step << " (" << nonlinear::name(kind)
+                      << "): fraction " << from << " -> " << target << ", retry " << retry
+                      << " (factor " << load_steps::factor_at(curves[increment.load_step - 1], retry)
+                      << ")" << std::endl;
+          };
+          if (bounds) {
+            const auto accepted = [&](double from, double target) {
+              std::cout << "Adaptive subincrement at increment " << step << ": fraction "
+                        << from << " -> " << target << ", size " << target - from << std::endl;
+            };
+            nonlinear::solve_bounded_interval(u, start, increment.fraction, max_cutbacks, *bounds,
+                                              attempt, report, accepted);
+          } else {
+            nonlinear::solve_interval(u, start, increment.fraction, max_cutbacks, attempt, report);
+          }
+          for (const auto &event : increment_history)
+            std::cout << event.dump() << std::endl;
+        } else {
+          attempt(increment.fraction);
+        }
+        if (cancelled) {
+          const std::runtime_error error("Cancelled");
+          emit_increment("increment_rejected", increment.fraction, factor, &error);
+          throw error;
+        }
+      });
+      contact_increment.accept();
+      hist.insert(hist.end(), increment_history.begin(), increment_history.end());
+      if (!checkpoint_path.empty()) {
+        auto snapshot = fingerprint->metadata(state.accepted_increments(), state.load_factor());
+        const auto *values = state.displacement().HostRead();
+        snapshot["displacement"] = std::vector<mfem::real_t>(values, values + s.Height());
+        snapshot["history"] = hist;
+        if (s.surface_contact.friction_enabled())
+          snapshot["contact_friction"] = s.surface_contact.checkpoint_state();
+        checkpoint::write(checkpoint_path, snapshot);
+      }
+      emit_increment("increment_accepted", increment.fraction, factor);
+    }
+    const Vector &u = state.displacement();
+    const double final_factor = state.load_factor();
     s.cache(u);
-    s.residual(r, 1, false);
+    s.residual(r, final_factor, false);
+#ifdef MFG_HIP_BASELINE
+    if (hip)
+      verify_hip_action(r, "residual");
+#endif
     const double *U = u.HostRead(), *R = r.HostRead(), *A = s.area.HostRead(),
                  *X = s.coords.HostRead();
     const int *F = s.fixed.HostRead();
@@ -450,7 +863,7 @@ int main(int argc, char **argv) {
       }
       for (int c = 0; c < 3; c++) {
         int i = 3 * n + c;
-        lf[c] += s.force[i];
+        lf[c] += final_factor * s.force[i];
         if (F[i]) {
           rf[c] += R[i];
           reactions.push_back({{"node", n}, {"component", c}, {"value", R[i]}});
@@ -471,6 +884,27 @@ int main(int argc, char **argv) {
            {"max_penetration_mm", penetration},
            {"min_J", s.minJ()},
            {"history", hist}};
+    if (s.contact_pair.count) {
+      auto contact = s.contact_pair.diagnostics(u, s.coords);
+      out["deformable_contact"] = contact;
+      out["contact_force_N"] = contact["slave_force_N"];
+      out["contact_master_force_N"] = contact["master_force_N"];
+      out["max_penetration_mm"] = contact["max_penetration_mm"];
+      out["contact_type"] = "deformable_small_sliding";
+    }
+    if (s.surface_contact.enabled()) {
+      out["contact_type"] = "surface_pairs";
+      const auto &interfaces = s.surface_contact.interfaces(s.coords, s.state);
+      out["contact_interfaces"] = interfaces;
+      for (const auto &entry : interfaces) {
+        penetration = std::max(penetration, entry.at("max_penetration_mm").get<double>());
+        for (int d = 0; d < 3; ++d)
+          cf[d] += entry.at("slave_force_N")[d].get<double>();
+      }
+      out["max_penetration_mm"] = penetration;
+      out["contact_force_N"] = {cf[0], cf[1], cf[2]};
+      out["contact_master_force_N"] = {-cf[0], -cf[1], -cf[2]};
+    }
     // Cauchy stress is postprocessed on CPU; equilibrium kernels remain on the selected device.
     json element_stress = json::array(), nodal_stress = json::array();
     std::vector<double> nodal(6 * s.nn, 0.0), weights(s.nn, 0.0);
@@ -505,6 +939,22 @@ int main(int argc, char **argv) {
     }
     out["element_cauchy_stress_MPa"] = element_stress;
     out["nodal_cauchy_stress_MPa"] = nodal_stress;
+#ifdef MFG_HIP_BASELINE
+    if (hip) {
+      int selected = 0;
+      hipDeviceProp_t properties{};
+      require(hipGetDevice(&selected) == hipSuccess &&
+                  hipGetDeviceProperties(&properties, selected) == hipSuccess,
+              "Could not read the selected HIP device");
+      out["hip_baseline"] = {{"device_name", properties.name},
+                             {"architecture", properties.gcnArchName},
+                             {"residual_device_verified", true},
+                             {"tangent_device_verified", false},
+                             {"krylov_vectors", krylov_ran ? "hip" : "not_run"},
+                             {"contact_action", s.penalty > 0. || s.contact_pair.count ? "hip" : "not_run"},
+                             {"control_and_result_recovery", "cpu"}};
+    }
+#endif
     if (settings.value("verify_tangent", false)) {
       Vector v(s.Height()), kv(s.Height()), up(s.Height()), um(s.Height()), rp(s.Height()),
           rm(s.Height());
@@ -513,29 +963,42 @@ int main(int argc, char **argv) {
       for (int i = 0; i < s.Height(); i++)
         v[i] = F[i] ? 0 : sin(double(i + 1));
       s.Mult(v, kv);
+#ifdef MFG_HIP_BASELINE
+      if (hip) {
+        verify_hip_action(kv, "tangent");
+        out["hip_baseline"]["tangent_device_verified"] = true;
+      }
+#endif
       double eps = 1e-7;
       add(u, eps, v, up);
       add(u, -eps, v, um);
       s.cache(up);
-      s.residual(rp, 1);
+      s.residual(rp, final_factor);
       s.cache(um);
-      s.residual(rm, 1);
+      s.residual(rm, final_factor);
       rp -= rm;
       rp /= 2 * eps;
       rp -= kv;
       out["tangent_relative_error"] = rp.Norml2() / std::max(kv.Norml2(), 1e-20);
       s.cache(u);
     }
+    if (s.surface_contact.enabled() && (cuda || s.surface_contact.friction_enabled())) {
+      auto stages = s.surface_contact.stage_backends();
+      stages["bulk_residual"] = backend;
+      stages["bulk_tangent"] = s.tangent_applied ? backend : "not_run";
+      stages["krylov_vectors"] = krylov_ran ? backend : "not_run";
+      stages["krylov_control"] = krylov_ran ? "cpu" : "not_run";
+      stages["newton_control"] = "cpu";
+      out["stage_backends"] = std::move(stages);
+      out["contact_cuda_batches"] = s.surface_contact.cuda_batches();
+    }
     out["wall_seconds"] =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::ofstream result_file(output);
-    result_file << out.dump(2) << '\n';
-    result_file.flush();
-    require(bool(result_file), "Cannot write result file: " + output);
+    write_result(output, out);
     return 0;
   } catch (const std::exception &e) {
     out = {
-        {"schema_version", 1}, {"status", cancelled ? "cancelled" : "failed"}, {"error", e.what()}};
+        {"schema_version", result_schema}, {"status", cancelled ? "cancelled" : "failed"}, {"error", e.what()}};
     if (!output.empty())
       std::ofstream(output) << out.dump(2) << '\n';
     std::cerr << out.dump() << std::endl;

@@ -1,0 +1,24 @@
+{
+  "units": "mm_N_MPa",
+  "surface_references": [
+    {"id": "MFEMContactSet", "label": "Sliding face", "body": "Slider", "subelements": ["Face2"]},
+    {"id": "MFEMContactSet001", "label": "Support face", "body": "Support", "subelements": ["Face1"]}
+  ],
+  "contact": {
+    "type": "surface_pairs",
+    "surfaces": [
+      {"id": "MFEMContactSet", "faces": [{"element": 0, "face": 3}]},
+      {"id": "MFEMContactSet001", "faces": [{"element": 1, "face": 3}]}
+    ],
+    "pairs": [
+      {
+        "id": "MFEMContactPair",
+        "slave": "MFEMContactSet",
+        "master": "MFEMContactSet001",
+        "penalty_N_per_mm3": 2300,
+        "search_distance_mm": 0.06,
+        "friction": {"coefficient": 0.42, "tangential_stiffness_MPa_per_mm": 815}
+      }
+    ]
+  }
+}

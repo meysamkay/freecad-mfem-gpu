@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "units": "mm_N_MPa",
+  "nodes": [
+    [0, 0, 0],
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+    [0.5, 0, 0],
+    [0, 0.5, 0],
+    [0, 0, 0.5],
+    [0.5, 0.5, -0.125],
+    [0.5, 0, 0.5],
+    [0, 0.5, 0.5]
+  ],
+  "elements": [
+    {"type": "tet10", "nodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "region": 7}
+  ],
+  "boundary_faces": [
+    {"type": "tri6", "nodes": [0, 2, 1, 5, 7, 4], "tag": 11}
+  ],
+  "material": {"young_modulus": 1000, "poisson_ratio": 0.3},
+  "dirichlet": [
+    {"node": 0, "component": 0, "value": 0},
+    {"node": 0, "component": 1, "value": 0},
+    {"node": 0, "component": 2, "value": 0},
+    {"node": 1, "component": 1, "value": 0},
+    {"node": 1, "component": 2, "value": 0},
+    {"node": 2, "component": 2, "value": 0}
+  ]
+}

@@ -99,3 +99,59 @@ No mesh-convergence study of bending/stress concentrations, general large slidin
 indefinite buckling, nearly incompressible response, or certification is claimed.
 The rigid-plane method is experimental. General contact and friction remain future
 work. See ARCHITECTURE.md for mathematical and execution limits.
+
+## Two deformable bodies — 2026-11-19
+
+`bash scripts/test.sh cuda` passes the existing CPU/CUDA mechanics, cancellation,
+FreeCAD bridge and rigid-contact tests plus the new `tests/deformable_contact.py`.
+The two-body suite verifies a uniaxial neo-Hookean reference solution,
+equal/opposite interface forces, deformation of both bodies, contact opening,
+nonmatching meshes, translated/rotated reference configurations, frictionless
+small tangential slip, invalid weights/self-contact and excessive-slip rejection.
+The analytic force is 10.027207789602 N; CPU/CUDA results agree to better than
+10⁻⁹ N, with directional tangent relative errors below 3 × 10⁻¹¹.
+
+`examples/DeformableContact.FCMacro` was run through FreeCAD MCP, using native
+Gmsh and FEM boundary objects and the same combined mesh for MFEM and CCX.
+Both converged; contact force differs by 0.2274%. The lower interface moves
+approximately −0.009995 mm in both solvers. This is a small-strain cross-check
+of differing material/contact formulations, not a convergence study.
+
+The new GUI mode was accepted, saved, reopened and exported successfully.
+A real solve from `SolverPanel` then automatically opened the native result
+viewer, hid both undeformed CAD bodies and showed the combined result mesh.
+Reports, example document and screenshots are in
+`results/deformable-contact-example/`; see [the formulation and limits](DEFORMABLE_CONTACT.md).
+
+## Contact face editor and automatic results — 2026-11-18
+
+`tests/contact_faces.py` checks face-derived planes, moved and rotated supports,
+saved references, curved/self-contact rejection, rejection of a meshed rigid
+master, and the single-plane restriction. The existing CPU and CUDA numerical
+regressions, cancellation, native constraints and FreeCAD export checks pass.
+
+`tests/contact_gui.FCMacro` was executed through FreeCAD MCP in the live GUI.
+It checks viewport and dropdown selection, Cancel preserving objects and
+visibility, invalid support rejection before committing, an editable contact
+after save/reopen, and a real CUDA contact solve automatically opening native
+result controls with displacement selected. The source body and original mesh
+are hidden and the rigid support remains visible. Evidence is saved in
+`results/contact-gui-test/report.json` and `auto-results.png`.
+
+## Native constraint continuation — 2026-11-14
+
+`bash scripts/test.sh` passed after completing native constant translational
+ displacement and surface force export. `tests/native_constraints.py` runs a
+real CPU solve with native displacement constraints, checks mesh discovery,
+force direction normalization and total component forces, suppression, and
+rejection of zero directions, custom amplitudes, spatial formulas and flow
+coupling. The CPU mechanics suite and FreeCAD save/reopen and CAD face tests
+also passed. CUDA and GUI tests were not rerun for this bridge-only change.
+
+
+Native solver menu registration was verified in a separate FreeCAD GUI process:
+MFEM appears beside the built-in solvers, targets the active analysis in a
+multi-analysis document, and supports standard edit/job control. The test
+process disabled the broken system VTK optional NumPy override registration
+(`KeyError: float32`); this is a test accommodation, not a system fix.
+The CPU and headless FreeCAD regression suite also passed.

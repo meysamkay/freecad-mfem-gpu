@@ -1,0 +1,126 @@
+"""Create, solve and compare two deformable bodies through native FreeCAD FEM."""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+import FreeCAD as App
+import FreeCADGui as Gui
+import ObjectsFem
+from femmesh.gmshtools import GmshTools
+from femtools.ccxtools import FemToolsCcx
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'addon'))
+from mfem_freecad.model import make_solver, make_boundary
+from mfem_freecad.bridge import export_job, import_result
+from mfem_freecad.gui import SolverPanel
+OUT=ROOT/'results/deformable-contact-example'; OUT.mkdir(exist_ok=True)
+for folder in ('mfem','ccx'): (OUT/folder).mkdir(exist_ok=True)
+doc=App.newDocument('Two_Deformable_Bodies')
+upper=doc.addObject('Part::Box','UpperBlock')
+upper.Label='Body A — upper elastic block'
+upper.Length=upper.Width=upper.Height=10
+lower=doc.addObject('Part::Box','LowerBlock')
+lower.Label='Body B — lower elastic block'
+lower.Length=lower.Width=lower.Height=10
+lower.Placement.Base=App.Vector(0,0,-10.01)
+assembly=doc.addObject('Part::Compound','TwoBodies')
+assembly.Links=[upper,lower]
+doc.recompute()
+a=ObjectsFem.makeAnalysis(doc,'AnalysisMFEM'); a.Label='MFEM — two deformable bodies'
+b=ObjectsFem.makeAnalysis(doc,'AnalysisCCX'); b.Label='CCX — two deformable bodies'
+mesh=ObjectsFem.makeMeshGmsh(doc,'MeshGmsh')
+mesh.Shape=assembly; mesh.CharacteristicLengthMax=2; mesh.CharacteristicLengthMin=2; mesh.ElementOrder='1st'
+a.addObject(mesh);doc.recompute(); GmshTools(mesh).create_mesh()
+assert mesh.FemMesh.VolumeCount>0
+ccxmesh=ObjectsFem.makeMeshGmsh(doc,'MeshCCX')
+ccxmesh.Shape=assembly;ccxmesh.FemMesh=mesh.FemMesh
+ccxmesh.CharacteristicLengthMax=2;ccxmesh.CharacteristicLengthMin=2;ccxmesh.ElementOrder='1st'
+b.addObject(ccxmesh)
+def face(obj,axis,position):
+    return next('Face'+str(i) for i,f in enumerate(obj.Shape.Faces,1) if abs(getattr(f.CenterOfMass,axis)-position)<1e-7)
+for analysis,suffix in [(a,'MFEM'),(b,'CCX')]:
+    material=ObjectsFem.makeMaterialSolid(doc,'Material'+suffix)
+    material.Material={'Name':'Elastic benchmark','YoungsModulus':'1000 MPa','YoungModulus':'1000 MPa','PoissonRatio':'0.3','Density':'1000 kg/m^3'}
+    analysis.addObject(material)
+    for body in (upper,lower):
+        conditions=[('x',0,0),('y',0,0),('z',10,-.03)] if body==upper else [('x',0,0),('y',0,0),('z',-10.01,0)]
+        for axis,position,value in conditions:
+            bc=ObjectsFem.makeConstraintDisplacement(doc,body.Name+axis.upper()+suffix)
+            bc.References=[(body,(face(body,axis,position),))]
+            bc.xFree=bc.yFree=bc.zFree=True
+            setattr(bc,axis+'Free',False);setattr(bc,axis+'Displacement',value)
+            analysis.addObject(bc)
+solver=make_solver(doc,a,mesh);solver.Device='cuda';solver.LoadSteps=10
+solver.OutputDirectory=str(OUT/'mfem')
+contact=make_boundary(doc,a,'Contact',[(upper,(face(upper,'z',0),))])
+contact.MasterFace=(lower,(face(lower,'z',-.01),))
+contact.ContactType='Deformable bodies (small sliding)'
+contact.Label='Contact: upper ↔ lower (both deformable)'
+cc=ObjectsFem.makeConstraintContact(doc,'ContactCCX')
+cc.References=[(upper,(face(upper,'z',0),)),(lower,(face(lower,'z',-.01),))]
+cc.SurfaceBehavior='Linear';cc.Slope='100000 MPa/mm';cc.Friction=False;cc.Adjust=0
+b.addObject(cc)
+cs=ObjectsFem.makeSolverCalculiXCcxTools(doc);b.addObject(cs)
+cs.GeometricalNonlinearity='nonlinear';cs.TimeInitialIncrement=.1;cs.TimeMaximumIncrement=.1
+cs.WorkingDir=str(OUT/'ccx')
+doc.recompute()
+job,ids=export_job(solver)
+job['solver']['verify_tangent']=True
+(OUT/'mfem/job.json').write_text(json.dumps(job,indent=2))
+with (OUT/'mfem/solver.log').open('w') as log:
+    subprocess.run([solver.Executable,str(OUT/'mfem/job.json'),str(OUT/'mfem/result.json')],stdout=log,stderr=subprocess.STDOUT,check=True)
+r=json.loads((OUT/'mfem/result.json').read_text())
+mr=import_result(solver,r,ids);mr.Label='MFEM CUDA — both bodies deform'
+solver.LastResult=str(OUT/'mfem/result.json')
+ft=FemToolsCcx(analysis=b,solver=cs);ft.update_objects();ft.setup_working_dir(str(OUT/'ccx'));ft.setup_ccx()
+assert not ft.check_prerequisites();ft.write_inp_file()
+with (OUT/'ccx/solver.log').open('w') as log:
+    subprocess.run([ft.ccx_binary,'-i',Path(ft.inp_file_name).stem],cwd=OUT/'ccx',env={**os.environ,'OMP_NUM_THREADS':'4'},stdout=log,stderr=subprocess.STDOUT,check=True)
+assert 'Job finished' in (OUT/'ccx/solver.log').read_text()
+sta=Path(ft.inp_file_name).with_suffix('.sta').read_text().splitlines()
+assert abs(float(sta[-1].split()[4])-1)<1e-9
+ft.load_results()
+cr=[o for o in b.Group if o.isDerivedFrom('Fem::FemResultObject')][-1]
+cr.Label='CCX — final result, both bodies deform'
+index={n:i for i,n in enumerate(cr.NodeNumbers)}
+assert set(ids)<=index.keys()
+assert all(tuple(mesh.FemMesh.getElementNodes(e))==tuple(ccxmesh.FemMesh.getElementNodes(e)) for e in mesh.FemMesh.Volumes)
+dat=Path(ft.inp_file_name).with_suffix('.dat').read_text()
+values=re.findall(r'total force \(fx,fy,fz\) for set LOWERBLOCKZCCX and time\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)',dat)
+assert values
+force_ccx=float(values[-1][3]);force_mfem=r['contact_force_N'][2]
+upper_ids=[i for i,p in enumerate(job['nodes']) if abs(p[2])<1e-7]
+lower_ids=[i for i,p in enumerate(job['nodes']) if abs(p[2]+.01)<1e-7]
+def mean_z(result,indices): return sum(result[i][2] for i in indices)/len(indices)
+uccx=[list(cr.DisplacementVectors[index[n]]) for n in ids]
+report={'status':'both solvers converged','nodes':len(ids),'tetrahedra':len(job['elements']),
+    'same_mesh':True,'initial_gap_mm':.01,'top_displacement_mm':-.03,
+    'contact_force_N':{'mfem':force_mfem,'ccx':force_ccx,'difference_percent':100*abs(force_mfem-force_ccx)/abs(force_ccx)},
+    'lower_contact_face_mean_Uz_mm':{'mfem':mean_z(r['displacement'],lower_ids),'ccx':mean_z(uccx,lower_ids)},
+    'upper_contact_face_mean_Uz_mm':{'mfem':mean_z(r['displacement'],upper_ids),'ccx':mean_z(uccx,upper_ids)},
+    'contact_diagnostics':r['deformable_contact'],'support_reaction_sum_N':r['support_reaction_N'],
+    'tangent_relative_error':r['tangent_relative_error'],
+    'max_nodal_displacement_difference_mm':max((App.Vector(*u)-App.Vector(*v)).Length for u,v in zip(r['displacement'],uccx)),
+    'limitations':['Planar fixed-reference contact projections; small sliding only, no friction.',
+                   'One homogeneous material, one pair. No mesh/penalty convergence study.',
+                   'MFEM neo-Hookean and CCX elastic NLGEOM material/contact discretizations differ.']}
+assert force_mfem>0 and force_ccx>0
+assert report['lower_contact_face_mean_Uz_mm']['mfem']<-.001
+assert report['lower_contact_face_mean_Uz_mm']['ccx']<-.001
+assert report['contact_force_N']['difference_percent']<2
+assert r['tangent_relative_error']<1e-6
+(OUT/'comparison.json').write_text(json.dumps(report,indent=2))
+summary=doc.addObject('App::FeaturePython','Comparison')
+summary.addProperty('App::PropertyString','Report');summary.Report=json.dumps(report,indent=2)
+for o in doc.Objects:o.ViewObject.Visibility=False
+mr.Mesh.ViewObject.Visibility=True
+Gui.activeDocument().activeView().viewAxonometric();Gui.activeDocument().activeView().fitAll()
+doc.saveAs(str(OUT/'Two_Deformable_Bodies.FCStd'))
+panel=SolverPanel(solver);panel.result_object=mr
+Gui.Control.showDialog(panel);panel.open_results()
+Gui.activeDocument().activeView().saveImage(str(OUT/'result.png'),1200,1000,'White')
+doc.save()
+print(json.dumps(report,indent=2))

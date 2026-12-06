@@ -1,20 +1,19 @@
 # MFEM Solid for FreeCAD
 
 A working experimental FreeCAD FEM add-on for finite-strain solid mechanics,
-with real MFEM CUDA kernels and frictionless rigid-plane contact. This repository
+with real MFEM CUDA kernels and frictionless rigid/deformable contact. This repository
 contains the native solver, FreeCAD task panels, runnable examples, build scripts,
 and numerical/GPU validation evidence.
 
-**Supported:** homogeneous compressible neo-Hookean elasticity, linear tetrahedra,
-incremental loading, Newton/CG solution, prescribed displacement, dead surface
-forces, rigid-plane penalty contact, displacement and Cauchy stress visualization.
+The frozen 0.1.0 candidate covers the tested Linux x86-64 CPU and SM86 CUDA
+configurations. See the [candidate capabilities and passing cases](docs/CANDIDATE_CAPABILITIES.md),
+the [package installation and user guide](docs/USER_GUIDE.md), and the
+[planar two-body tutorial](docs/DEFORMABLE_CONTACT.md).
 
-**Not supported:** deformable-body/self-contact, friction, curved/moving contact
-surfaces, quadratic tetrahedra/hexahedra, multiple materials, plasticity, near-
-incompressibility, dynamic analysis, automatic load-step cutback, or buckling.
-This is a validated initial implementation, not a production-qualified solver.
+## Developer checkout quick start
 
-## Start on this machine
+These steps use checkout builds and macros. Package users should follow the
+installation guide above.
 
 1. Open FreeCAD, then run `LaunchMFEM.FCMacro` using **Macro → Macros → Execute**.
    It loads the project locally and opens a ready-to-solve tension example.
@@ -45,27 +44,37 @@ FreeCADGui.activateWorkbench('MFEMWorkbench')
 The macro already adds the module path and registers commands. For persistent
 installation, link this project's `addon` directory into the FreeCAD user Mod
 folder as `MFEMSolid`, then restart. Keep the project layout intact: the default
-executable and examples are resolved relative to the add-on. No global add-on
-installation or desktop configuration changes were made during development.
+executable and examples are resolved relative to the add-on. The MFEM add-on link is installed in this machine's FreeCAD user module folder.
 
-## Your own model
+## Your own Tet4 tutorial model
 
 - Create a FEM analysis and a **first-order tetrahedral volume mesh** in FreeCAD.
   Set Gmsh's element order to 1. Select the mesh and use **Add MFEM solver**.
 - Select CAD faces and use **Prescribed displacement**. Zero checked components
   fixes those directions; unchecked components remain free. Provide enough
-  constraints to remove all rigid-body motion. Native FEM fixed constraints work.
+  constraints to remove all rigid-body motion. Native FEM fixed and constant
+  translational displacement constraints also work.
 - Select loaded faces and use **Surface force**; enter total X/Y/Z forces in N.
-  Force is distributed using reference triangle areas. Other native force,
-  pressure and displacement objects are rejected rather than silently ignored.
+  Force is distributed using reference triangle areas. Native FEM force objects
+  are supported on faces using their direction and total force. Suppressed
+  constraints are skipped. Pressure, custom amplitudes, displacement formulas
+  and flow coupling are rejected. With no mesh assigned, the solver selects
+  the sole mesh in its analysis.
 - Set Young modulus (MPa) and Poisson ratio in the solver panel. A single native
-  FEM material takes precedence. Multiple materials are rejected.
-- For contact, select candidate exterior faces with **Contact faces**. Configure
-  the solver's plane normal, signed offset in mm, and penalty in N/mm³. The allowed
-  half-space is `normal dot position >= offset`. Check penetration and reaction
-  convergence when adjusting penalty; excessive penalty worsens conditioning.
+  FEM material takes precedence. Use one material for this tutorial.
+- For contact, use **Contact between faces** to choose deformable faces and a
+  planar rigid support in the view or dropdowns. The editor shows the initial
+  gap and derives the plane automatically. Double-click the contact to edit it.
+  Mesh only the deformable body; the support defines an infinite stationary
+  rigid plane. Set contact stiffness in N/mm³ and check penalty sensitivity.
+  For two deformable bodies, choose **Deformable bodies (small sliding)** and
+  mesh both separate solids in one compound. See the two-body guide above.
 - Open **Solve / settings** or double-click the MFEM solver. Choose an executable,
   backend, increments and tolerance. The mesh must remain unchanged during a run.
+- Successful solves automatically open FreeCAD's native result controls with
+  displacement colouring and deformation scale 1. Original body geometry and
+  old result meshes are hidden. Uncheck **Open results automatically after
+  solving** to stay in the solver panel instead.
 
 ## Build reproducibly
 
@@ -133,3 +142,22 @@ are faster on CPU. These are local measurements, not general performance claims.
 
 Project code is MIT licensed. Dependency licensing and verified upstream sources
 are recorded in docs/ARCHITECTURE.md.
+
+## Native FEM solver menu
+
+With `addon` installed in FreeCAD's user `Mod` directory, restart FreeCAD and
+switch to **FEM**. Activate your analysis, then choose **MFEM** from the existing
+solver submenu. Double-click SolverMFEM or use **Solver Job Control** to configure
+and run it. The command adds to the active analysis, including when a document
+contains multiple analyses.
+
+Use the standard Gmsh or Netgen mesher with **first-order tetrahedra**. The solver
+uses the analysis mesh; no MFEM-specific mesh is needed. Native fixed,
+constant translational displacement and face force constraints are supported.
+Use standard FEM material objects as usual. Native pressure, general contact,
+spatial formulas and custom amplitudes remain unsupported and report errors.
+
+The [stock FreeCAD control](docs/DAILY_DEVELOPMENT_TASKS.md#2026-11-26--w41d4-native-failure-repeated-and-remaining-work-ordered)
+reproduced a VTK NumPy registration error (`KeyError: float32`) without the
+add-on. The candidate's GUI evidence covers the MFEM Solid workbench.
+Native FEM menu registration still requires a compatible stock profile.

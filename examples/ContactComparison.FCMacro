@@ -1,0 +1,7 @@
+"""Create and solve the MFEM/CalculiX rigid-platen contact benchmark."""
+import runpy
+from pathlib import Path
+
+folder = Path(__file__).resolve().parent
+runpy.run_path(str(folder / "create_contact_comparison.py"))
+runpy.run_path(str(folder / "solve_contact_comparison.py"))

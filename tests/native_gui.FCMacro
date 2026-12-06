@@ -11,6 +11,7 @@ exec((root/'addon/InitGui.py').read_text())
 Gui.activateWorkbench('MFEMWorkbench')
 solver=create()
 panel=SolverPanel(solver)
+panel.auto_results.setChecked(False)  # This test inspects the solver panel after completion.
 panel.exe.setText(str(root/'build-cuda/mfem-solid'))
 panel.device.setCurrentText('cuda')
 panel.folder.setText(str(root/'results/native-gui'))

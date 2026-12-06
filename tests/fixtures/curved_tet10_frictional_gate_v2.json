@@ -1,0 +1,85 @@
+{
+  "schema_version": 2,
+  "units": "mm_N_MPa",
+  "device": "cpu",
+  "nodes": [
+    [0,0,0],
+    [0,1,0],
+    [1,0,0],
+    [0,0,-1],
+    [0,0.5,0],
+    [0.5,0,0],
+    [0,0,-0.5],
+    [0.5,0.5,0.035],
+    [0,0.5,-0.5],
+    [0.5,0,-0.5],
+    [0.12,0.12,0.06],
+    [0.75,0.12,0.06],
+    [0.12,0.75,0.06],
+    [0.12,0.12,0.81],
+    [0.435,0.12,0.06],
+    [0.12,0.435,0.06],
+    [0.12,0.12,0.435],
+    [0.435,0.435,0.08],
+    [0.435,0.12,0.435],
+    [0.12,0.435,0.435]
+  ],
+  "elements": [
+    {"type": "tet10", "nodes": [0,1,2,3,4,5,6,7,8,9], "region": 7},
+    {"type": "tet10", "nodes": [10,11,12,13,14,15,16,17,18,19], "region": 11}
+  ],
+  "boundary_faces": [
+    {"type": "tri6", "nodes": [0,2,1,5,7,4], "tag": 71},
+    {"type": "tri6", "nodes": [10,12,11,15,17,14], "tag": 111}
+  ],
+  "region_materials": [
+    {"region": 7, "young_modulus": 1600, "poisson_ratio": 0.28},
+    {"region": 11, "young_modulus": 1000, "poisson_ratio": 0.3}
+  ],
+  "contact": {
+    "type": "surface_pairs",
+    "surfaces": [
+      {"id": "master", "faces": [{"element": 0, "face": 3}]},
+      {"id": "slave", "faces": [{"element": 1, "face": 3}]}
+    ],
+    "pairs": [
+      {
+        "id": "curved-interface",
+        "slave": "slave",
+        "master": "master",
+        "penalty_N_per_mm3": 600,
+        "search_distance_mm": 0.2,
+        "friction": {"coefficient": 0.3, "tangential_stiffness_MPa_per_mm": 1200}
+      }
+    ]
+  },
+  "dirichlet": [
+    {"node":0,"component":0,"value":0}, {"node":0,"component":1,"value":0}, {"node":0,"component":2,"value":0},
+    {"node":1,"component":0,"value":0}, {"node":1,"component":1,"value":0}, {"node":1,"component":2,"value":0},
+    {"node":2,"component":0,"value":0}, {"node":2,"component":1,"value":0}, {"node":2,"component":2,"value":0},
+    {"node":3,"component":0,"value":0}, {"node":3,"component":1,"value":0}, {"node":3,"component":2,"value":0},
+    {"node":4,"component":0,"value":0}, {"node":4,"component":1,"value":0}, {"node":4,"component":2,"value":0},
+    {"node":5,"component":0,"value":0}, {"node":5,"component":1,"value":0}, {"node":5,"component":2,"value":0},
+    {"node":6,"component":0,"value":0}, {"node":6,"component":1,"value":0}, {"node":6,"component":2,"value":0},
+    {"node":7,"component":0,"value":0}, {"node":7,"component":1,"value":0}, {"node":7,"component":2,"value":0},
+    {"node":8,"component":0,"value":0}, {"node":8,"component":1,"value":0}, {"node":8,"component":2,"value":0},
+    {"node":9,"component":0,"value":0}, {"node":9,"component":1,"value":0}, {"node":9,"component":2,"value":0},
+    {"node":10,"component":0,"value":0.04}, {"node":10,"component":1,"value":0}, {"node":10,"component":2,"value":-0.12},
+    {"node":11,"component":0,"value":0.04}, {"node":11,"component":1,"value":0}, {"node":11,"component":2,"value":-0.12},
+    {"node":12,"component":0,"value":0.04}, {"node":12,"component":1,"value":0}, {"node":12,"component":2,"value":-0.12},
+    {"node":13,"component":0,"value":0.04}, {"node":13,"component":1,"value":0}, {"node":13,"component":2,"value":-0.12},
+    {"node":14,"component":0,"value":0.04}, {"node":14,"component":1,"value":0}, {"node":14,"component":2,"value":-0.12},
+    {"node":15,"component":0,"value":0.04}, {"node":15,"component":1,"value":0}, {"node":15,"component":2,"value":-0.12},
+    {"node":16,"component":0,"value":0.04}, {"node":16,"component":1,"value":0}, {"node":16,"component":2,"value":-0.12},
+    {"node":17,"component":1,"value":0}, {"node":17,"component":2,"value":-0.12},
+    {"node":18,"component":0,"value":0.04}, {"node":18,"component":1,"value":0}, {"node":18,"component":2,"value":-0.12},
+    {"node":19,"component":0,"value":0.04}, {"node":19,"component":1,"value":0}, {"node":19,"component":2,"value":-0.12}
+  ],
+  "load_steps": [
+    {"increments":2,"curve":[[0,0],[1,0.55]]},
+    {"increments":3,"curve":[[0,0.55],[1,1]]},
+    {"increments":3,"curve":[[0,1],[1,0.55]]},
+    {"increments":2,"curve":[[0,0.55],[1,0]]},
+    {"increments":3,"curve":[[0,0],[1,0.75]]}
+  ]
+}

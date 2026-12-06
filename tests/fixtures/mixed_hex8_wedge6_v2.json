@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "units": "mm_N_MPa",
+  "device": "cpu",
+  "nodes": [
+    [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+    [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+    [2, 0, 0], [2, 0, 1]
+  ],
+  "node_ids": [100, 105, 110, 115, 120, 125, 130, 135, 140, 145],
+  "elements": [
+    {"type": "hex8", "nodes": [0, 1, 2, 3, 4, 5, 6, 7], "region": 7},
+    {"type": "wedge6", "nodes": [1, 8, 2, 5, 9, 6], "region": 11}
+  ],
+  "region_materials": [
+    {"region": 7, "young_modulus": 1000, "poisson_ratio": 0},
+    {"region": 11, "young_modulus": 2000, "poisson_ratio": 0}
+  ],
+  "dirichlet": [
+    {"node": 0, "component": 0, "value": 0},
+    {"node": 0, "component": 1, "value": 0},
+    {"node": 0, "component": 2, "value": 0},
+    {"node": 3, "component": 0, "value": 0},
+    {"node": 3, "component": 1, "value": 0},
+    {"node": 3, "component": 2, "value": 0},
+    {"node": 4, "component": 0, "value": 0},
+    {"node": 4, "component": 1, "value": 0},
+    {"node": 4, "component": 2, "value": 0},
+    {"node": 7, "component": 0, "value": 0},
+    {"node": 7, "component": 1, "value": 0},
+    {"node": 7, "component": 2, "value": 0}
+  ],
+  "loads": [
+    {"node": 8, "component": 0, "value": 2.5},
+    {"node": 2, "component": 0, "value": 2.5},
+    {"node": 9, "component": 0, "value": 2.5},
+    {"node": 6, "component": 0, "value": 2.5}
+  ]
+}

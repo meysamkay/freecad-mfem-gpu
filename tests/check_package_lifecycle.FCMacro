@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: MIT
+"""Check the installed module through the native FreeCAD FEM workbench."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
+
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+stage = Path(os.environ["MFEM_TEST_STAGE"])
+phase = os.environ["MFEM_TEST_PHASE"]
+package_only = os.environ.get("MFEM_TEST_PACKAGE_ONLY") == "1"
+package = Path(os.environ["MFEM_TEST_PACKAGE"]).resolve()
+baseline = Path(os.environ["MFEM_TEST_BASELINE"])
+window = Gui.getMainWindow()
+doc = None
+panel = None
+
+
+def finish(error=None):
+    if error:
+        details = panel.log.toPlainText() if panel else ""
+        (stage / "failure.txt").write_text(error + "\n" + details)
+        print(error, flush=True)
+    if doc is not None:
+        Gui.Control.closeDialog()
+        App.closeDocument(doc.Name)
+    QtCore.QTimer.singleShot(0, window.close)
+
+
+def verify():
+    try:
+        solver = doc.SolverMFEM
+        assert solver.LastResult and panel.progress.value() == 100
+        path = Path(solver.LastResult)
+        result = json.loads(path.read_text())
+        assert result["device"] == "cpu" and result["status"] == "converged"
+        assert result["nodes"] == 27 and result["elements"] == 48
+        assert Path(panel.process.program()).samefile(package / "runtime/cpu/bin/mfem-solid")
+        assert not solver.Executable
+        if phase == "install":
+            doc.saveAs(str(baseline))
+        (stage / "job.json").write_text((path.parent / "job.json").read_text())
+        (stage / "result.json").write_text(path.read_text())
+        scope = "MFEM workbench" if package_only else "native FEM registration"
+        print(f"PASS {phase}: {scope} and packaged CPU example", flush=True)
+        finish()
+    except Exception:
+        finish(traceback.format_exc())
+
+
+def native_registration():
+    global doc
+    assert "FEM_SolverCalculiX" in Gui.listCommands()
+    actions = []
+    for menu in window.menuBar().findChildren(QtWidgets.QMenu):
+        names = [action.objectName() for action in menu.actions()]
+        if "FEM_SolverCalculiX" in names:
+            actions.extend(action for action in menu.actions()
+                           if action.objectName() == "FEM_SolverMFEM")
+    assert len(actions) == 1, f"Expected one MFEM action in the native solver submenu, got {len(actions)}"
+
+    import Fem
+    import FemGui
+    import ObjectsFem
+    import numpy
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkCommonCore import vtkBitArray, vtkFloatArray, vtkVersion
+    assert Fem.isVtkCompatible(vtkBitArray())
+    assert Fem.getVtkVersion() == vtkVersion.GetVTKVersion()
+    array = vtkFloatArray()
+    array.InsertNextValue(0.5)
+    values = vtk_to_numpy(array)
+    assert values.dtype == numpy.float32 and values.tolist() == [0.5]
+    version = {
+        "freecad": App.Version(), "fem_vtk": Fem.getVtkVersion(),
+        "python": sys.version.split()[0], "numpy": numpy.__version__,
+        "vtk_array_dtype": str(values.dtype), "package": str(package),
+        "user_data": App.getUserAppDataDir(),
+    }
+    (stage / "profile.json").write_text(json.dumps(version, indent=2) + "\n")
+    print(f"{phase}: FreeCAD {'.'.join(App.Version()[:3])}, VTK {Fem.getVtkVersion()}, "
+          f"NumPy {numpy.__version__}, Python {sys.version.split()[0]}", flush=True)
+
+    doc = App.newDocument("NativeRegistration")
+    other = ObjectsFem.makeAnalysis(doc, "Other")
+    active = ObjectsFem.makeAnalysis(doc, "Active")
+    FemGui.setActiveAnalysis(active)
+    native_menu = actions[0].parent()
+    native_menu.aboutToShow.emit()
+    assert actions[0].isEnabled()
+    actions[0].trigger()
+    solver = doc.getObject("SolverMFEM")
+    assert solver in active.Group and solver not in other.Group
+    Gui.activeDocument().setEdit(solver.Name)
+    assert Gui.Control.activeDialog()
+    Gui.activeDocument().resetEdit()
+    App.closeDocument(doc.Name)
+    doc = None
+
+
+def exercise():
+    global doc, panel
+    try:
+        expected = "MFEMWorkbench" if package_only else "FemWorkbench"
+        assert Gui.activeWorkbench().name() == expected, Gui.activeWorkbench().name()
+        from mfem_freecad import package_runtime
+        assert package_runtime.PROJECT == package
+        assert (package / "mfem_freecad/result_data.py").is_file() == (phase != "install")
+        if not package_only:
+            native_registration()
+        else:
+            version = {"freecad": App.Version(), "python": sys.version.split()[0],
+                       "workbench": expected, "package": str(package),
+                       "user_data": App.getUserAppDataDir()}
+            (stage / "profile.json").write_text(json.dumps(version, indent=2) + "\n")
+
+        if phase == "install":
+            from mfem_freecad.example import create
+            solver = create()
+            doc = solver.Document
+        else:
+            doc = App.openDocument(str(baseline))
+            solver = doc.SolverMFEM
+        from mfem_freecad.gui import SolverPanel
+        panel = SolverPanel(solver)
+        panel.auto_results.setChecked(False)
+        Gui.Control.showDialog(panel)
+        panel.run.click()
+        assert panel.process, panel.log.toPlainText()
+        panel.process.finished.connect(lambda *_: QtCore.QTimer.singleShot(0, verify))
+    except Exception:
+        finish(traceback.format_exc())
+
+
+def start():
+    try:
+        Gui.activateWorkbench("MFEMWorkbench" if package_only else "FemWorkbench")
+        QtCore.QTimer.singleShot(100, exercise)
+    except Exception:
+        finish(traceback.format_exc())
+
+
+QtCore.QTimer.singleShot(700, start)

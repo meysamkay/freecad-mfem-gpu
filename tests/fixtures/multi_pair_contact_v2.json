@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "units": "mm_N_MPa",
+  "nodes": [
+    [0, 0, 0], [0, 1, 0], [1, 0, 0], [0, 0, -1], [0.0, 0.5, 0.0],
+    [0.5, 0.0, 0.0], [0.0, 0.0, -0.5], [0.5, 0.5, 0.0], [0.0, 0.5, -0.5], [0.5, 0.0, -0.5],
+    [0, 0, 0.1], [1, 0, 0.1], [0, 1, 0.1], [0, 0, 1.1], [0.5, 0.0, 0.1],
+    [0.0, 0.5, 0.1], [0.0, 0.0, 0.6], [0.5, 0.5, 0.1], [0.5, 0.0, 0.6], [0.0, 0.5, 0.6],
+    [1.05, 0.05, 0.15], [0.05, 1.05, 0.15], [0.05, 0.05, 1.15], [1.05, 1.05, 1.15], [0.55, 0.55, 0.15],
+    [0.55, 0.05, 0.65], [1.05, 0.55, 0.65], [0.05, 0.55, 0.65], [0.55, 1.05, 0.65], [0.55, 0.55, 1.15]
+  ],
+  "elements": [
+    {"type": "tet10", "nodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "region": 7},
+    {"type": "tet10", "nodes": [10, 11, 12, 13, 14, 15, 16, 17, 18, 19], "region": 8},
+    {"type": "tet10", "nodes": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29], "region": 9}
+  ],
+  "material": {"young_modulus": 1000, "poisson_ratio": 0.3},
+  "dirichlet": [],
+  "contact": {
+    "type": "surface_pairs",
+    "surfaces": [
+      {"id": "lower-top", "faces": [{"element": 0, "face": 3}]},
+      {"id": "middle-base", "faces": [{"element": 1, "face": 3}]},
+      {"id": "middle-slope", "faces": [{"element": 1, "face": 0}]},
+      {"id": "upper-base", "faces": [{"element": 2, "face": 3}]}
+    ],
+    "pairs": [
+      {"id": "lower-interface", "slave": "middle-base", "master": "lower-top", "penalty_N_per_mm3": 2500, "search_distance_mm": 0.2},
+      {"id": "upper-interface", "slave": "upper-base", "master": "middle-slope", "penalty_N_per_mm3": 5000, "search_distance_mm": 0.3}
+    ]
+  }
+}

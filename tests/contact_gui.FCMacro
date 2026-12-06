@@ -1,0 +1,103 @@
+"""Live FreeCAD GUI regression: selection, cancel, persistence and auto-results."""
+import json
+import sys
+import traceback
+from pathlib import Path
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "addon"))
+from mfem_freecad.example import create
+from mfem_freecad.gui import ContactPanel, SolverPanel, BoundaryViewProvider
+
+out = ROOT / "results/contact-gui-test"
+out.mkdir(exist_ok=True)
+s = create("contact")
+d = s.Document
+body = d.addObject("Part::Box", "Body")
+body.Length = body.Width = body.Height = 1
+plate = d.addObject("Part::Box", "Plate")
+plate.Length = plate.Width = 2
+plate.Height = 1
+plate.Placement.Base = App.Vector(-0.5, -0.5, -1)
+curve = d.addObject("Part::Cylinder", "Curve")
+d.recompute()
+curve.ViewObject.Visibility = False
+count = len(d.Objects)
+visibility = {o.Name: o.ViewObject.Visibility for o in d.Objects}
+cancelled = ContactPanel(s)
+Gui.Control.showDialog(cancelled)
+cancelled.refs = [(body, ("Face5",))]
+cancelled.reject()
+assert len(d.Objects) == count
+assert all(d.getObject(n).ViewObject.Visibility == v for n, v in visibility.items())
+c = d.MFEMContact
+editor = ContactPanel(s, c)
+Gui.Control.showDialog(editor)
+editor.manual.setChecked(False)
+Gui.Selection.clearSelection()
+Gui.Selection.addSelection(body, "Face5")
+editor.use_body()
+Gui.Selection.addSelection(curve, "Face1")
+editor.use_master()
+assert not editor.accept()
+assert "flat" in editor.status.text()
+assert not c.MasterFace
+# Select the hidden support face using the dropdown controls.
+editor.object_combo.setCurrentIndex(editor.objects.index(plate))
+editor.face_combo.setCurrentIndex(5)
+editor.add_master()
+assert "Initial gap: 0 mm" in editor.status.text()
+assert editor.accept()
+assert c.MasterFace[0] == plate and not c.NodeIDs
+assert isinstance(c.ViewObject.Proxy, BoundaryViewProvider)
+d.saveAs(str(out / "contact-gui.FCStd"))
+name = d.Name
+App.closeDocument(name)
+d = App.openDocument(str(out / "contact-gui.FCStd"))
+s = d.SolverMFEM
+assert d.MFEMContact.MasterFace[0] == d.Plate
+assert isinstance(d.MFEMContact.ViewObject.Proxy, BoundaryViewProvider)
+panel = SolverPanel(s)
+panel.device.setCurrentText("cuda")
+panel.folder.setText(str(out))
+Gui.Control.showDialog(panel)
+panel.start()
+timer = QtCore.QTimer()
+attempts = 0
+def check():
+    global attempts
+    attempts += 1
+    try:
+        if not getattr(panel, "result_object", None):
+            if attempts > 100:
+                raise AssertionError("Timed out waiting for solver result")
+            return
+        rb = Gui.getMainWindow().findChild(QtWidgets.QRadioButton, "rb_abs_displacement")
+        if not rb and attempts < 100:
+            return
+        assert rb and rb.isChecked(), "Native result controls did not open on displacement"
+        res = panel.result_object
+        assert Gui.activeDocument().getInEdit().Object == res
+        assert res.Mesh.ViewObject.Visibility
+        assert not d.Body.ViewObject.Visibility
+        assert d.Plate.ViewObject.Visibility
+        assert not s.Mesh.ViewObject.Visibility
+        r = json.loads(Path(s.LastResult).read_text())
+        assert r["status"] == "converged" and r["contact_force_N"][2] > 0
+        d.save()
+        Gui.getMainWindow().grab().save(str(out / "auto-results.png"))
+        (out / "report.json").write_text(json.dumps({
+            "status": "passed", "cancel_preserved_model": True,
+            "curved_support_rejected": True, "viewport_and_dropdown_selection": True,
+            "save_reopen_editable_contact": True, "automatic_native_results": True,
+            "original_geometry_hidden": True, "contact_force_N": r["contact_force_N"][2],
+        }, indent=2))
+        timer.stop()
+    except Exception:
+        (out / "report.json").write_text(json.dumps({"status": "failed", "error": traceback.format_exc()}, indent=2))
+        timer.stop()
+timer.timeout.connect(check)
+timer.start(200)

@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: MIT
+"""Run the registered example from a freshly installed MFEM module."""
+import json
+import os
+from pathlib import Path
+import traceback
+
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore
+
+root = Path(os.environ["MFEM_TEST_PACKAGE"]).resolve()
+output = Path(os.environ["MFEM_TEST_OUTPUT"])
+mode = os.environ["MFEM_TEST_DEVICE"]
+window = Gui.getMainWindow()
+solver = None
+panel = None
+
+
+def finish(error=None):
+    if error:
+        log = panel.log.toPlainText() if panel else ""
+        (output / "gui-failure.txt").write_text(error + "\n" + log)
+        App.Console.PrintError(error + "\n")
+    if solver is not None:
+        Gui.Control.closeDialog()
+        App.closeDocument(solver.Document.Name)
+    window.close()
+
+
+def verify_result():
+    try:
+        assert solver.LastResult and panel.progress.value() == 100
+        result_file = Path(solver.LastResult)
+        result = json.loads(result_file.read_text())
+        assert str(solver.Device) == mode and result["device"] == mode
+        assert result["status"] == "converged"
+        assert any(obj.TypeId == "Fem::FemResultObjectPython" for obj in solver.Document.Objects)
+        assert not solver.Executable, "GUI persisted a hardcoded executable override"
+        (output / "gui-result.json").write_text(result_file.read_text())
+        solver.Document.saveAs(str(output / "Example.FCStd"))
+        print(f"PASS FreeCAD {'.'.join(App.Version()[:3])} installed MFEM {mode} example")
+        finish()
+    except Exception:
+        finish(traceback.format_exc())
+
+
+def start():
+    global solver, panel
+    try:
+        from mfem_freecad import package_runtime
+        assert package_runtime.PROJECT == root
+        assert "MFEMWorkbench" in Gui.listWorkbenches()
+        assert "FEM_SolverMFEM" in Gui.listCommands()
+        Gui.activateWorkbench("MFEMWorkbench")
+        assert "MFEM_Example" in Gui.listCommands()
+        Gui.runCommand("MFEM_Example")
+        solver = App.ActiveDocument.getObject("SolverMFEM")
+        assert solver and not solver.Executable
+        Gui.Control.closeDialog()
+        from mfem_freecad.gui import SolverPanel
+        panel = SolverPanel(solver)
+        Gui.Control.showDialog(panel)
+        panel.device.setCurrentText(mode)
+        panel.auto_results.setChecked(False)
+        panel.run.click()
+        assert panel.process, "The solver panel did not start a process."
+        panel.process.finished.connect(lambda *_: QtCore.QTimer.singleShot(0, verify_result))
+    except Exception:
+        finish(traceback.format_exc())
+
+
+def timed_out():
+    if not (output / "gui-result.json").exists():
+        finish("Timed out waiting for the MFEM GUI solve.")
+
+
+QtCore.QTimer.singleShot(1000, start)
+QtCore.QTimer.singleShot(25000, timed_out)
