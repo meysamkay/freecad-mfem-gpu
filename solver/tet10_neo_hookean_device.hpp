@@ -7,11 +7,15 @@
 namespace tet10::neo_hookean {
 namespace device_detail {
 
+enum class Action { residual, tangent, diagonal };
+
+template <Action action>
 inline void apply(const DeviceData &data, const mfem::Vector &material, const mfem::Vector &state,
                   const mfem::Vector *direction, mfem::Vector &output) {
   if (output.Size() != state.Size() ||
       (direction && (direction->Size() != state.Size() || direction == &output)))
-    throw std::runtime_error("Neo-Hookean device action requires distinct vectors of mesh DOF size");
+    throw std::runtime_error(
+        "Neo-Hookean device action requires distinct vectors of mesh DOF size");
   const auto *u = state.Read();
   const auto *du = direction ? direction->Read() : nullptr;
   auto *result = output.Write();
@@ -23,53 +27,66 @@ inline void apply(const DeviceData &data, const mfem::Vector &material, const mf
   const int nq = data.quadrature_count();
 
   mfem::forall(state.Size(), [=] MFEM_HOST_DEVICE(int i) { result[i] = 0.0; });
-  mfem::forall(data.element_count(), [=] MFEM_HOST_DEVICE(int e) {
+  // The smoother applies this operator many times per Newton step.
+  // Distribute the integration points across the device and keep each thread's
+  // storage independent of the number of quadrature points.
+  if (data.element_count() > std::numeric_limits<int>::max() / nq)
+    throw std::runtime_error("Tet10 quadrature exceeds the device index range");
+  mfem::forall(data.element_count() * nq, [=] MFEM_HOST_DEVICE(int eq) {
+    const int e = eq / nq, q = eq % nq;
     using mfem::real_t;
     const auto *cell = cells + 10 * e;
     const real_t mu = parameters[2 * e], lambda = parameters[2 * e + 1];
-    real_t offsets[10][3] = {}, increments[10][3] = {}, forces[10][3] = {};
+    real_t gradients[10][3];
+    const real_t det = detail::packed_physical_gradients(cell, xyz, reference + 30 * q, gradients);
+    const real_t weight = weights[q] * det;
+    // Deformation gradient F and its directional derivative H, stored by column.
+    real_t f[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, h[3][3] = {};
     for (int a = 1; a < 10; ++a)
       for (int c = 0; c < 3; ++c) {
-        offsets[a][c] = u[3 * cell[a] + c] - u[3 * cell[0] + c];
-        if (du)
-          increments[a][c] = du[3 * cell[a] + c] - du[3 * cell[0] + c];
-      }
-    for (int q = 0; q < nq; ++q) {
-      real_t gradients[10][3];
-      const real_t det =
-          detail::packed_physical_gradients(cell, xyz, reference + 30 * q, gradients);
-      const real_t weight = weights[q] * det;
-      // Deformation gradient F and its directional derivative H, stored by column.
-      real_t f[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, h[3][3] = {};
-      for (int a = 1; a < 10; ++a)
+        const real_t offset = u[3 * cell[a] + c] - u[3 * cell[0] + c];
         for (int d = 0; d < 3; ++d)
-          for (int c = 0; c < 3; ++c) {
-            f[d][c] += offsets[a][c] * gradients[a][d];
-            if (du)
-              h[d][c] += increments[a][c] * gradients[a][d];
-          }
-
-      real_t b[3][3];
-      for (int d = 0; d < 3; ++d) {
-        const auto *left = f[(d + 1) % 3];
-        const auto *right = f[(d + 2) % 3];
-        for (int c = 0; c < 3; ++c) {
-          const int i = (c + 1) % 3, j = (c + 2) % 3;
-          b[d][c] = left[i] * right[j] - left[j] * right[i];
+          f[d][c] += offset * gradients[a][d];
+        if (action == Action::tangent) {
+          const real_t increment = du[3 * cell[a] + c] - du[3 * cell[0] + c];
+          for (int d = 0; d < 3; ++d)
+            h[d][c] += increment * gradients[a][d];
         }
       }
-      const real_t j = f[0][0] * b[0][0] + f[0][1] * b[0][1] + f[0][2] * b[0][2];
-      real_t log_j_slope = 0.0;
-      for (int d = 0; d < 3; ++d)
+
+    real_t b[3][3];
+    for (int d = 0; d < 3; ++d) {
+      const auto *left = f[(d + 1) % 3];
+      const auto *right = f[(d + 2) % 3];
+      for (int c = 0; c < 3; ++c) {
+        const int i = (c + 1) % 3, j = (c + 2) % 3;
+        b[d][c] = left[i] * right[j] - left[j] * right[i];
+      }
+    }
+    const real_t j = f[0][0] * b[0][0] + f[0][1] * b[0][1] + f[0][2] * b[0][2];
+    real_t log_j_slope = 0.0;
+    for (int d = 0; d < 3; ++d)
+      for (int c = 0; c < 3; ++c) {
+        b[d][c] /= j; // B = inverse transpose of F.
+        log_j_slope += b[d][c] * h[d][c];
+      }
+    const real_t pressure = lambda * ::log(j) - mu;
+    if (action == Action::diagonal) {
+      // The same-node tangent block is mu |g|^2 I + (lambda - pressure)
+      // (B g)(B g)^T, with g the physical shape gradient and B = F^{-T}.
+      for (int a = 0; a < 10; ++a) {
+        const auto *g = gradients[a];
+        const real_t shear = mu * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
         for (int c = 0; c < 3; ++c) {
-          b[d][c] /= j; // B = inverse transpose of F.
-          log_j_slope += b[d][c] * h[d][c];
+          const real_t bg = b[0][c] * g[0] + b[1][c] * g[1] + b[2][c] * g[2];
+          ::AtomicAdd(result[3 * cell[a] + c], weight * (shear + (lambda - pressure) * bg * bg));
         }
-      const real_t pressure = lambda * ::log(j) - mu;
+      }
+    } else {
       real_t piola[3][3];
       for (int d = 0; d < 3; ++d)
         for (int c = 0; c < 3; ++c) {
-          if (du) {
+          if (action == Action::tangent) {
             // dP = mu H + lambda (B:H) B - pressure B H^T B.
             real_t product = 0.0;
             for (int k = 0; k < 3; ++k)
@@ -81,13 +98,13 @@ inline void apply(const DeviceData &data, const mfem::Vector &material, const mf
           }
         }
       for (int a = 0; a < 10; ++a)
-        for (int c = 0; c < 3; ++c)
+        for (int c = 0; c < 3; ++c) {
+          real_t force = 0;
           for (int d = 0; d < 3; ++d)
-            forces[a][c] += weight * piola[d][c] * gradients[a][d];
+            force += piola[d][c] * gradients[a][d];
+          ::AtomicAdd(result[3 * cell[a] + c], weight * force);
+        }
     }
-    for (int a = 0; a < 10; ++a)
-      for (int c = 0; c < 3; ++c)
-        ::AtomicAdd(result[3 * cell[a] + c], forces[a][c]);
   });
 }
 
@@ -117,7 +134,8 @@ public:
     }
   }
 
-  DeviceOperator(const job_reader::Job &job, const mfem::Vector &displacement) : DeviceOperator(job) {
+  DeviceOperator(const job_reader::Job &job, const mfem::Vector &displacement)
+      : DeviceOperator(job) {
     Update(displacement);
   }
 
@@ -139,7 +157,8 @@ public:
         validate_deformation(nodes, local);
         for (int q = 0; q < rule.GetNPoints(); ++q) {
           const auto [gradients, weight] = detail::elastic_point(nodes, rule.IntPoint(q));
-          min_J = std::min(min_J, positive_deformation_determinant(deformation_gradient(local, gradients)));
+          min_J = std::min(
+              min_J, positive_deformation_determinant(deformation_gradient(local, gradients)));
         }
       } catch (const DeformationError &error) {
         throw DeformationError("elements[" + std::to_string(e) + "]: " + error.what());
@@ -152,16 +171,23 @@ public:
   mfem::MemoryClass GetMemoryClass() const override { return mfem::Device::GetDeviceMemoryClass(); }
 
   void Residual(mfem::Vector &force) const {
-    device_detail::apply(data_, material_, state_, nullptr, force);
+    device_detail::apply<device_detail::Action::residual>(data_, material_, state_, nullptr, force);
     ++residual_calls;
   }
 
   void Mult(const mfem::Vector &direction, mfem::Vector &action) const override {
-    device_detail::apply(data_, material_, state_, &direction, action);
+    device_detail::apply<device_detail::Action::tangent>(data_, material_, state_, &direction,
+                                                         action);
     ++tangent_calls;
   }
 
-  mutable std::size_t residual_calls = 0, tangent_calls = 0;
+  void AssembleDiagonal(mfem::Vector &diagonal) const override {
+    device_detail::apply<device_detail::Action::diagonal>(data_, material_, state_, nullptr,
+                                                          diagonal);
+    ++diagonal_calls;
+  }
+
+  mutable std::size_t residual_calls = 0, tangent_calls = 0, diagonal_calls = 0;
 
 private:
   DeviceData data_;

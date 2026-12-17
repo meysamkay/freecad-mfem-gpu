@@ -69,11 +69,11 @@ See examples/*.json for complete runnable inputs.
 
 ## Named surface pairs
 
-Tet4 v1 and Tet10 v2 jobs can declare `contact.type = "surface_pairs"`. The
-reader validates and resolves this input. Search, contact enforcement and
-per-interface result production require the subsequent surface-pair solver.
-The solve CLI currently rejects this contact type. The rigid-plane and
-small-sliding alternatives above retain their input and output fields.
+Tet4 v1 and nonlinear Tet10 v2 jobs can solve `contact.type = "surface_pairs"`
+on CPU and CUDA. For Tet10, set `analysis = "nonlinear_neo_hookean"`.
+The FreeCAD bridge makes this selection automatically for active native
+Contact constraints. The two surfaces of each Tet10 pair must have
+disjoint nodes. A surface can contain multiple Tri6 facets.
 
 | Field within `contact` | Meaning |
 |---|---|
@@ -109,3 +109,39 @@ pair in input order. Records describe the last accepted configuration.
 
 The [multi-pair reader fixture](../tests/fixtures/multi_pair_contact_v2.json)
 defines two interfaces across three Tet10 bodies.
+
+## Nonlinear Tet10 linear solves
+
+Each Newton correction uses GMRES with a relative linear tolerance of
+`1e-10` and a default limit of 1,000 iterations (`solver.max_linear`).
+The full operator includes the active contact tangent. The preconditioner
+uses the constrained solid tangent at the current displacement. For a
+positive diagonal the CPU solver uses symmetric Gauss-Seidel and CUDA
+uses a degree-four Chebyshev polynomial with diagonal scaling. The CUDA
+implementation evaluates the diagonal and tangent on the device without
+assembling a global stiffness matrix.
+
+History rows that solve for a correction include `linear_iterations`.
+For CUDA jobs, `stage_usage` reports `krylov_solves`, `krylov_iterations`,
+`preconditioned_solves` and `bulk_diagonal_assemblies`. These counts
+include attempted corrections during cutbacks. `bulk_tangent_actions`
+includes the additional matrix-vector products for the preconditioner.
+The accepted displacement still has to satisfy the nonlinear force
+tolerances. A failed correction reports the inner iteration count and
+relative residual.
+
+## Tet10 distributed loads in version 2
+
+Both linear and `nonlinear_neo_hookean` Tet10 jobs accept `surface_loads`
+entries with an integer `tag` and exactly one of `pressure_MPa` or
+`traction_MPa` (a three-component vector). Tags refer to outward Tri6
+`boundary_faces`. Positive pressure points inward. A global three-component
+`body_acceleration_mm_per_s2` requires `density_kg_per_m3` for each material.
+These dead loads integrate on the original geometry. Nonlinear solves scale
+the combined force by the current load factor, including cutbacks and
+restarts. When supplied, the final distributed contributions are reported
+as `surface_force_N` and `body_force_N` at the final load factor.
+
+The FreeCAD bridge converts native total forces to consistent nodal loads.
+For Tet4 and first-order brick, wedge and pyramid meshes it also converts
+pressure and self-weight to nodal loads before writing the job.

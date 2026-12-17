@@ -4,4 +4,5 @@ __pycache__/
 *.pyc
 results/
 *.FCStd1
+*.FCBak
 dist/

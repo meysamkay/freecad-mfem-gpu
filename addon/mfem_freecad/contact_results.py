@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide import QtCore, QtWidgets
 
 from .bridge import analysis_for
-from .general_contact import definitions
+from .general_contact import definitions, native_contacts
 from .result_data import latest_result, saved_history
 
 
@@ -52,7 +52,8 @@ class ContactResultsPanel:
             if not path or not Path(path).expanduser().is_file():
                 raise ValueError("Solve the analysis first. No MFEM result file is available.")
             result = json.loads(Path(path).expanduser().read_text())
-        labels = {pair.Name: pair.Label for pair in definitions(analysis_for(solver), "Pair")}
+        analysis = analysis_for(solver)
+        labels = {pair.Name: pair.Label for pair in definitions(analysis, "Pair") + native_contacts(analysis)}
         return cls(result, labels)
 
     def __init__(self, result, labels):
@@ -70,6 +71,8 @@ class ContactResultsPanel:
         self.values = {}
         for key, label in (
             ("load_factor", "Load factor"),
+            ("active_points", "Active contact points"),
+            ("max_penetration_mm", "Maximum penetration (mm)"),
             ("min_gap_mm", "Minimum gap (mm)"),
             ("max_pressure_MPa", "Maximum pressure (MPa)"),
             ("max_slip_mm", "Maximum slip (mm)"),
@@ -100,7 +103,7 @@ class ContactResultsPanel:
         rows = self.history[self.pair.currentData()]
         load, record = rows[self.increment.currentData()]
         self.values["load_factor"].setText(_number(load))
-        for key in ("min_gap_mm", "max_pressure_MPa", "max_slip_mm"):
+        for key in ("active_points", "max_penetration_mm", "min_gap_mm", "max_pressure_MPa", "max_slip_mm"):
             self.values[key].setText(_number(record.get(key)))
         for key in ("slave_force_N", "master_force_N"):
             self.values[key].setText(_vector(record.get(key)))

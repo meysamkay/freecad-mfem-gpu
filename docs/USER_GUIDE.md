@@ -1,155 +1,219 @@
-# Using MFEM in FreeCAD
+# Using MFEM in the FreeCAD FEM workbench
 
-## 1. Install the package and run the supplied example
+## 1. Install and find the solver
 
-1. Verify the [frozen candidate checksums](../results/w42d1-9GorHv/candidate.sha256) from the repository root with `sha256sum -c results/w42d1-9GorHv/candidate.sha256`.
-2. Close FreeCAD and copy the entire `MFEM-Solid-0.1.0-cpu` or
-   `MFEM-Solid-0.1.0-cuda` directory from `results/w42d1-9GorHv/packages`
-   into the active FreeCAD user profile's `Mod` directory. Install one variant
-   per profile. Keep the package's internal layout intact.
-3. Start FreeCAD 1.1.4 and choose the **MFEM Solid** workbench. Run
-   **Nonlinear example**, select `cpu` or supported `cuda`, and leave
-   **Solver executable** empty to use the packaged runtime. Click **Solve**.
-4. Save the document as `.FCStd` and reopen it to inspect the accepted result.
+Close FreeCAD. Install **one** copy in the `Mod` folder of your active
+profile. To locate the profile in the FreeCAD Python console, use
+`App.getUserAppDataDir()`. On the tested Linux system the module folder
+is `~/.local/share/FreeCAD/v1-1/Mod`.
 
-The qualified package is Linux x86-64, with CUDA tested on an RTX 3060 (SM86).
-The CUDA variant also includes the CPU runtime. See the tested procedures and
-host/device split in the [candidate capability matrix](CANDIDATE_CAPABILITIES.md).
+- For a checkout, [build the solver](../README.md#build-reproducibly),
+  then link `addon` as `Mod/MFEM`. Keep the checkout and build folders
+  together so automatic executable selection can find them.
+- For a binary package built from this source, copy the entire
+  `MFEM-Solid-…` directory into `Mod`. Preserve its `runtime` folder.
+  The CUDA package includes the CPU runtime. The frozen candidate predates
+  this workflow. Rebuild both the add-on and runtime together when updating.
 
-On a profile with a working native FEM workbench, you can also activate an
-analysis and use **Solve → MFEM** to insert a solver. The stock FEM startup
-issue under **Troubleshooting** affects that path on the candidate test system.
+To make a new package from completed builds, choose an empty output directory.
+Run one of these commands from the checkout.
 
-## 2. Generate a volume mesh
+```sh
+bash scripts/package_binary.sh dist/native build-cpu
+bash scripts/package_binary.sh dist/native build-cpu build-cuda
+```
 
-1. Select the solid geometry.
-2. Use FreeCAD's normal **Gmsh** or **Netgen** mesh command.
-3. Choose **first-order / linear elements**. For Gmsh, set `ElementOrder` to
-   `1`; for Netgen, disable second-order elements.
-4. Generate the mesh and ensure its mesh object belongs to your analysis.
+Start FreeCAD and select **FEM**. Use **Model → New Analysis** or activate
+an existing analysis by double-clicking it. Choose **Solve → Solver MFEM**
+or its blue M toolbar button. The command adds **SolverMFEM** to the active
+analysis and selects it. Keep CalculiX or Elmer if you want to compare
+solvers. Select the solver you want to run in the model tree.
 
-MFEM reads the standard FreeCAD FEM mesh. Use four-node volume tetrahedra for
-this tutorial. If FreeCAD cannot find Gmsh, open **Preferences → FEM → Gmsh**
-and select the installed Gmsh executable. Other element and solver combinations
-are listed in the [candidate capability matrix](CANDIDATE_CAPABILITIES.md).
+![FreeCAD Solve menu with Solver MFEM selected below Elmer](images/mfem-solve-menu.png)
 
-If the analysis has one mesh, MFEM can discover it automatically. If it has
-several, choose the intended one in the solver's **Volume mesh** field.
+The separate **MFEM Solid** workbench is optional. Its **Nonlinear example**
+uses the original solver material fields. New solvers created in FEM expect
+a standard solid material.
 
-## 3. Assign the material
+To try a complete model right away, open
+[examples/NativeCantilever.FCStd](../examples/NativeCantilever.FCStd).
+Double-click **Solver MFEM**, then **Check model** and **Solve**. The file
+already contains the quadratic mesh and combined loads from section 6.
+Save a copy before experimenting with different settings.
 
-Add a standard FEM solid material to the analysis and set its **Young's modulus**
-and **Poisson's ratio**. Use one homogeneous material for the whole mesh.
+## 2. Prepare a mesh
 
-A native material takes precedence over the material fields in the MFEM panel.
-If no native material is present, MFEM uses those panel fields instead.
+Select the solid and use the normal FEM **Mesh** commands for Gmsh or
+Netgen. Generate a volume mesh and check that it appears under the analysis.
+If the analysis has one active input mesh, MFEM finds it even if you added
+the solver first. With multiple meshes, select one before creating the
+solver or choose it in the **Mesh** field in Job Control.
 
-MFEM currently interprets these parameters using a compressible neo-Hookean
-finite-strain elastic model. Selecting a material card does not enable its
-plasticity, thermal, or other advanced properties. Young's modulus must be
-positive, and Poisson's ratio must be greater than −1 and less than 0.49.
+| Mesh | Analysis setting | Device | Material assignment |
+| --- | --- | --- | --- |
+| Tet4 | Default, finite-strain neo-Hookean | CPU or CUDA | One homogeneous solid material |
+| Tet10 | Default without contact, linear elastic | CPU or CUDA | One material or solid regions |
+| Tet10 | Default with FEM Contact, nonlinear neo-Hookean | CPU or CUDA | One material or solid regions |
+| Tet10 | Nonlinear Tet10, neo-Hookean | CPU | One material or solid regions |
+| Hex8 | Default, linear elastic | CPU or CUDA | One material or solid regions |
+| Wedge6, Pyramid5 and mixtures with Hex8 | Default, linear elastic | CPU | One material or solid regions |
 
-## 4. Apply built-in boundary conditions
+The choice of element order changes the default constitutive model.
+For a small-strain comparison with a linear solver, use **second-order**
+tetrahedra and **Default**. For a first-order finite-strain example, use
+Tet4. Shells, beams, Hex20 and Hex27 are outside this FreeCAD workflow.
+Regenerate the mesh after changing the geometry.
 
-Select the relevant CAD faces and use FreeCAD's standard FEM constraint commands.
-Keep the constraints in the same analysis as the solver and mesh.
+## 3. Add the material and loads
 
-| Built-in condition | How MFEM uses it |
+Use **Model → Materials → Solid Material**. Enter a positive Young's modulus
+with units and a Poisson ratio greater than −1 and below 0.5 (below 0.49
+for Tet4). Supply a positive density for self-weight. For a homogeneous
+part, leave the material references empty. With multiple materials, assign
+complete non-overlapping solids. At most one unassigned material can cover
+the remaining regions. Standard cards supply elastic properties and density.
+Selecting a card does not enable plasticity or thermal coupling.
+
+Use **Model → Mechanical Boundary Conditions and Loads** to constrain and
+load the model. Alternatively, double-click the solver, choose
+**Add FEM object…**, finish FreeCAD's editor and return to the solver.
+The panel summarizes the objects in the analysis. Suppressed objects are
+excluded from the solve.
+
+| Native FEM object | Effect |
 | --- | --- |
-| Fixed | Sets X, Y, and Z displacements to zero on the selected faces. |
-| Displacement | Applies each constrained translation; components marked free remain free. Constant nonzero values are supported. |
-| Force | Applies the specified total force in its direction, distributed over selected exterior faces by their reference areas. |
-| Suppressed constraint | Skipped during export. |
+| Fixed | Locks all translations on the selected faces, edges or vertices. |
+| Displacement | Prescribes the selected X, Y and Z translations, including nonzero values. Leave unconstrained directions and rotations free. |
+| Force | Applies one **total** force in the resolved FreeCAD direction, including reversal. Choose vertices, edges or exterior faces. Use separate objects for different kinds of selection. |
+| Pressure | Applies pressure to exterior faces. Positive pressure acts inward. Use **Reversed** to pull outward. |
+| Self-weight | Applies gravity to the whole mesh using the material density, direction and acceleration. |
+| Contact | Uses a linear penalty on two meshed sides. See the contact limits below. |
 
-Use face selections. Vertex and edge references are not supported by this bridge.
-For a force, the entered magnitude is the **total force**, not pressure or force
-per node. Its direction must be nonzero. Force direction is fixed during the
-solve; it does not follow the deformed face.
+Forces are shared equally among selected vertices, or distributed by
+reference length or area with the element shape functions. Pressure and
+gravity use the undeformed mesh. The loads scale with the nonlinear load
+factor. Follower pressure, spatial displacement formulas, rotational DOFs,
+custom amplitudes and flow coupling are unsupported. The exporter converts
+FreeCAD quantities to mm, N and MPa.
 
-Provide enough restraint to remove rigid translation and rotation. Avoid
-conflicting displacement values on shared nodes. On a prescribed-displacement
-face, leave transverse components free if you want lateral contraction.
+## 4. Check and solve
 
-This Tet4 tutorial uses the listed native constraints. The exporter reports
-unsupported objects and stale face references during preflight. See the
-[candidate matrix](CANDIDATE_CAPABILITIES.md) for other load and contact procedures.
+Double-click **SolverMFEM** or select it and choose **Solve → Solver Job
+Control**. Check the mesh counts, material, restraints and loads. Start
+with **CPU**. **CUDA** requires a compatible NVIDIA GPU and a CUDA build.
+The packaged GPU runtime targets SM86.
 
-## 5. Configure and run
+![Solver Job Control for the supplied cantilever model](images/mfem-job-control.png)
 
-Double-click `SolverMFEM`, or select it and choose **Solve / settings** in MFEM Solid.
+- **Check model** validates the exported model without launching a solver.
+  Resolve missing inputs, stale references and conflicting displacements.
+  Every free solid needs enough restraint to prevent rigid translation
+  and rotation. Contact models require a separate stability assessment.
+- **Solve** starts a job and shows progress. **Cancel solve** stops it.
+  Leave the model unchanged until the run finishes. An unsuccessful or
+  cancelled run preserves the last accepted result.
+- **Solve → Run Solver** runs the selected solver directly with the stored
+  settings. The native progress dialog also supports cancellation.
 
-| Panel setting | What to choose |
-| --- | --- |
-| Volume mesh | The generated mesh in this analysis. |
-| Compute device | `cpu` for an initial small test; `cuda` for the tested SM86 configuration. |
-| Solver executable | Leave empty for package lookup. An explicit path overrides the package selection. |
-| Load increments | Start with the default 10. Loads and prescribed displacements are applied incrementally. |
-| Newton iteration limit | Start with the default 30 per increment. |
-| Relative force tolerance | Start with the default `1e-8`. |
-| Run output folder | Default for the package: `MFEM/results` under FreeCAD’s user data directory. |
+Under **Advanced settings**, leave **Solver executable** empty for automatic
+selection. An explicit executable overrides the selected runtime. The
+**Working directory** defaults to FreeCAD's FEM preference. Choose a
+persistent directory if you want to keep the raw files after closing the
+document. Each solve gets its own `run-*` directory with `job.json`,
+`solver.log` and, when available, `result.json`. The folder button opens
+the current run. Default nonlinear settings are 10 increments and 30 Newton
+iterations per increment. Nonlinear Tet10 also offers adaptive increments,
+cutbacks and subincrement history.
 
-The CUDA executable also supports CPU execution. The CPU-only executable cannot
-run a CUDA job. Small models can be faster on CPU because GPU startup has overhead.
+## 5. Inspect and save results
 
-Leave plane/contact fields at their defaults for a model without MFEM contact
-faces; they do not create contact by themselves.
+MFEM adds a native mechanical result to the analysis. Its display mesh
+belongs to that result, so reruns continue to use the original input mesh.
+The result stores nodal displacement and the solver diagnostics. Tet4 and
+Tet10 also provide averaged stresses, von Mises stress and principal
+stresses. The linear brick, wedge and pyramid path provides displacement.
 
-Click **Solve inside the MFEM panel**. The generic FEM **Run Solver** command
-is not integrated with this add-on. Watch the panel log and progress bar.
-Use **Cancel solve** to stop a run; cancelled runs do not import accepted results.
-Do not change the mesh or model while a solve is running.
+Use **View result** or double-click the result to change the contour or
+deformation scale. Panel solves open the result by default. Uncheck
+**Open results after solving** to stay in Job Control. **Inspect data…**
+shows nodal values, support reactions and available solver history and
+offers CSV export. Save the document as `.FCStd` to preserve the result.
 
-Success is reported as:
+MFEM follows the FEM preference to keep results on rerun. With it off,
+a successful solve replaces this solver's previous unshared results.
+Other solvers' results and externally referenced objects are retained.
 
-> Converged. Displacement and averaged Cauchy stress imported.
+## 6. First model and expected reaction
 
-## 6. Inspect and save results
+1. Create a 10 × 2 × 2 mm box along X and a FEM analysis.
+2. Choose **Solve → Solver MFEM**. Mesh the box with Gmsh, using
+   second-order elements and a maximum element size of 1 mm.
+3. Assign steel with a Young's modulus of 210 GPa, Poisson ratio 0.3 and
+   density 7850 kg/m³.
+4. Fix the end at X = 0. Apply a 10 N force pointing along +X on the other end.
+5. Double-click the MFEM solver, leave **Default** and **CPU** selected,
+   click **Check model**, then **Solve**. The axial reaction should be −10 N.
+6. Add inward pressure of 0.5 MPa to the same 4 mm² end and self-weight of
+   10 m/s² along −Z. Select the solver and choose **Solve → Run Solver**.
+   Expect −8 N along X and +0.00314 N along Z. The
+   [GUI regression](../tests/native_registration.FCMacro) uses this model.
 
-After convergence, MFEM adds a result mesh and mechanical result object to the
-analysis. The original mesh is hidden and the result is initially displayed
-with displacement colors and deformation scale 1.
+## 7. Native contact
 
-Use FreeCAD's result controls to inspect displacement, averaged Cauchy stress,
-von Mises stress, and principal stresses, or to adjust the deformation scale.
-Stress is averaged at nodes; assess mesh refinement before relying on local peaks.
+### Try the example
 
-Save the FreeCAD document (`.FCStd`) to retain the model and imported results.
-Each solve also creates a unique `run-*` directory containing:
+Open [NativeContact.FCStd](../examples/NativeContact.FCStd). Double-click
+**Solver MFEM**, click **Check model** and run the analysis. The mesh and
+results are embedded. **Contact results…** lists the active points,
+maximum pressure, penetration and forces on both bodies by increment.
+The top block moves down 0.03 mm across a 0.01 mm gap. At full displacement
+the forces on the two 1 mm² faces should be approximately +9.57 N and
+−9.57 N along Z. Their sum is approximately zero.
 
-- `job.json`: exported mesh, material, constraints and solver settings.
-- `solver.log`: process output and iteration information.
-- `result.json`: solver output, including convergence status when available.
+### Set up a model in FEM
 
-The panel prints the run directory. The solver object's `LastResult` property
-records the accepted result file. A failed run does not produce a new accepted
-result; existing result objects may still be visible from an earlier solve.
+1. Keep the bodies as separate solids in one compound. Mesh the compound
+   with Gmsh or Netgen. Choose first- or second-order tetrahedra. For
+   touching faces turn off **Coherence Mesh** in Gmsh or **Glue** in
+   Netgen and remesh. Both faces need independent mesh nodes.
+2. Add the solid material, supports and loads or prescribed displacement.
+   Restrain rigid motion of each body before the gap closes. An open
+   contact cannot support a free body. Hide the mesh to select CAD faces.
+3. Open **Solver MFEM → Add FEM object… → Contact…**. This opens the
+   built-in FEM editor. Select the slave face or faces and click **Add**
+   in the slave list. Select one opposing face and click **Add** in the
+   master list. Use the finer surface as slave when practical. Add another
+   Contact object for each additional interface.
+4. Choose **Linear** surface behavior, a positive slope and zero adjustment.
+   Leave thermal contact off. The slope is pressure per penetration.
+   1 MPa/mm equals 1 GPa/m in FreeCAD. For Coulomb friction, enable
+   friction, set a nonnegative coefficient and a positive stick slope.
+   The slope of 10,000 MPa/mm in the example applies to its test material
+   and dimensions. Check penetration and sensitivity to stiffness for
+   your model.
+5. Reopen Job Control and leave **Analysis** at **Default**. With an active
+   Contact constraint Tet10 automatically uses finite-strain elasticity
+   and all six nodes of each triangular contact face. Check the displayed
+   facet counts. **Advanced settings** provides load steps and nonlinear
+   increment controls. Try smaller increments if a large step fails.
+   Suppressing all native contacts restores the default linear Tet10
+   analysis. An explicit nonlinear selection remains in effect.
 
-## 7. A simple first model
-
-For a first model on a profile with a working FEM workbench and Gmsh:
-
-1. Create a box, for example 10 × 2 × 2 mm, with its length along X.
-2. Create a FEM analysis and a first-order Gmsh tetrahedral mesh with a maximum
-   element length of 1 mm.
-3. Assign one material, for example E = 1000 MPa and Poisson's ratio = 0.3.
-4. Fix the face at X = 0 with a built-in fixed constraint.
-5. On the face at X = 10 mm, add a built-in displacement constraint:
-   X displacement = 0.1 mm; Y and Z free.
-6. Switch to **MFEM Solid**, select the mesh, and choose **Add MFEM solver**. Open its panel, select CPU and click **Solve**.
-7. Check that the fixed face stays still and the opposite face moves 0.1 mm
-   in X. Some transverse contraction is expected away from the fixed face.
-
-The [headless fresh-box check](../results/w42d3-t5l17M/fresh-box.log)
-used these dimensions, material and face restraints and verified prescribed
-motion, force balance and save/reopen. The packaged tension GUI example in
-section 1 supplies its own mesh and boundary conditions.
+The solver searches the deformed surfaces using one facet diameter of
+padding per interface. This does not change the initial gap. CUDA uses
+host search and projection with device assembly for Tet10 contact.
+The native interface supports deformable pairs on Tet4 and Tet10.
+Self-contact, welded interfaces, hard or exponential behavior, thermal
+contact, adjustment and contact on brick, wedge or pyramid elements are
+outside this workflow. Keep the optional legacy rigid-plane and
+small-sliding definitions in separate analyses.
 
 ## 8. Optional rigid-plane contact
 
 1. Create the deformable body and a separate rigid support. Mesh **only the
    deformable body** for MFEM.
-2. Choose **MFEM Solid → Contact between faces**, or **Set up / edit contact
-   faces…** in the solver panel. No preselection is required.
+2. Choose **MFEM Solid → Contact between faces**, or **Advanced settings → Add MFEM contact…**
+   in Job Control. No preselection is required.
 3. Select body faces in the view and click **Use selected face(s)**. Use Ctrl
    to select several. For hidden faces, use the object/face dropdowns and
    **Add as body face**.
@@ -184,8 +248,7 @@ and penalty sensitivity for your problem.
 After a successful solve, the latest result is coloured automatically, old
 meshes and the covering CAD body are hidden, and FreeCAD's native result panel
 opens on displacement magnitude with deformation scale 1. Use its controls to
-switch to stress or change the scale. Disable **Open results automatically after
-solving** to keep the solver log visible; **View last accepted result** opens the result panel
+switch to stress or change the scale. Disable **Open results after solving** to keep the solver log visible; **View result** opens the result panel
 later. Failed or cancelled solves do not open new results.
 
 ## 9. Two deformable bodies
@@ -218,18 +281,13 @@ and history.
 
 | Symptom | Action |
 | --- | --- |
-| MFEM Solid workbench missing | Verify the package directory is inside the active profile's `Mod` directory and restart FreeCAD. |
-| MFEM menu entry disabled | Activate an analysis in the active document. |
-| FEM fails to open with `KeyError: float32` | The [stock FreeCAD control](DAILY_DEVELOPMENT_TASKS.md#2026-11-26--w41d4-native-failure-repeated-and-remaining-work-ordered) reproduces a system VTK NumPy registration failure with no add-on installed. Use the qualified MFEM Solid example path for the supplied example. |
-| No volume mesh / no tetrahedral volumes | Generate a solid volume mesh and place it in the active analysis. |
-| Tet4 tutorial input expects first-order elements | Regenerate with first-order elements in Gmsh or Netgen. |
-| No mesh nodes found on selected faces | Check face references against the meshed solid; remesh and reselect faces if geometry changed. |
-| Conflicting prescribed displacements | Remove overlapping constraints that assign different values to the same component. |
-| Unsupported native constraint | Use the supported conditions listed above, or suppress the unsupported condition if it is not needed. |
-| Executable missing / CUDA runtime failure | Check the executable path; try the CPU executable with device `cpu`. |
-| Newton iteration limit / linear solve failure | Check restraints, material, mesh quality and load magnitude. Try smaller loading increments by increasing their count. A larger iteration limit alone may not resolve the cause. |
-| Mesh changed during solve | Run again with the model unchanged. |
-
-The solid tutorial uses **mm, N and MPa**. Its solver settings and material
-describe the homogeneous Tet4 example. The candidate matrix lists the tested
-adaptive nonlinear Tet10 and separate CLI procedures.
+| Solver MFEM missing | Check that the active profile contains one copy of the updated add-on with `InitGui.py` at its top level. Restart FreeCAD. |
+| Solver command disabled | Close the current task dialog and activate a FEM analysis in the current document. |
+| Run Solver disabled | Select **SolverMFEM** in the tree. |
+| No volume mesh | Generate a 3D mesh in the active analysis. Check for suppressed meshes. |
+| Missing or conflicting boundary nodes | Remesh, reselect the changed geometry and check for overlapping prescriptions. |
+| Executable missing | Clear the override in Advanced settings and install the matching runtime. For a checkout, verify the build completed. |
+| CUDA error | Check the device and runtime. Choose CPU explicitly to run on the processor. |
+| Tet10 GMRES correction failed | For a refined contact mesh, check that **Solver executable** points to the updated solver or clear it to use the installed build. If no contact points are active, check that each body is restrained before the gap closes. The error reports the linear residual and iteration count. |
+| Newton or linear solve failure | Check constraints, units, mesh quality and loads. For nonlinear solves try smaller load increments. Review the run log. |
+| Results visible after a failed run | The displayed result is the last accepted one. Check the solver's Last Result path and the latest run log. |

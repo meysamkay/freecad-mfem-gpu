@@ -1,80 +1,59 @@
 # MFEM Solid for FreeCAD
 
-A working experimental FreeCAD FEM add-on for finite-strain solid mechanics,
-with real MFEM CUDA kernels and frictionless rigid/deformable contact. This repository
-contains the native solver, FreeCAD task panels, runnable examples, build scripts,
-and numerical/GPU validation evidence.
+Use MFEM from the **FEM** workbench for static solid mechanics on CPU or CUDA.
+The add-on uses FreeCAD analysis objects, meshes, material cards, constraints
+and mechanical results. It runs a separate MFEM executable.
 
-The frozen 0.1.0 candidate covers the tested Linux x86-64 CPU and SM86 CUDA
-configurations. See the [candidate capabilities and passing cases](docs/CANDIDATE_CAPABILITIES.md),
-the [package installation and user guide](docs/USER_GUIDE.md), and the
-[planar two-body tutorial](docs/DEFORMABLE_CONTACT.md).
+**Try it immediately.** After installation, open
+[NativeCantilever.FCStd](examples/NativeCantilever.FCStd), switch to FEM
+and double-click **Solver MFEM**. The file includes a mesh, steel material,
+support, loads and a solved mechanical result. Click **Solve** to rerun it.
 
-## Developer checkout quick start
+## Solve an existing FEM model
 
-These steps use checkout builds and macros. Package users should follow the
-installation guide above.
+1. Install the add-on and restart FreeCAD. If you use a checkout, build the
+   solver first and link the checkout's `addon` directory into the active
+   FreeCAD profile's `Mod` directory as `MFEM`. See the
+   [installation and first model guide](docs/USER_GUIDE.md).
+2. Switch to **FEM** and activate an analysis. Select **Solve → Solver MFEM**
+   beside CalculiX and Elmer, or use its blue M toolbar button. Other solvers
+   can stay in the analysis. MFEM selects the new solver in the tree.
+3. Use a Gmsh or Netgen volume mesh, a **Solid Material**, supports and
+   loads in that analysis. Double-click **SolverMFEM** to see the inputs.
+   **Add FEM object…** opens FreeCAD's own creation commands.
+4. Click **Check model**, then **Solve**. Alternatively, select the MFEM
+   solver in the tree and use the FEM **Solve → Run Solver** command.
+   **Solve → Solver Job Control** opens the same panel as a double-click.
+5. Double-click the new mechanical result to inspect displacement and, on
+   supported elements, stress. **Inspect data…** in Job Control shows
+   forces, nodal values and solver history and exports CSV.
 
-1. Open FreeCAD, then run `LaunchMFEM.FCMacro` using **Macro → Macros → Execute**.
-   It loads the project locally and opens a ready-to-solve tension example.
-2. Choose **cpu** or **cuda** and press **Solve**. CUDA is available on this
-   machine's RTX 3060. The GUI stays responsive and provides **Cancel solve**.
-3. A deformed, displacement-colored result mesh appears. The native FEM result
-   object also contains averaged Cauchy, von Mises and principal stresses.
-   Use FreeCAD's result controls to choose other fields/deformation scales.
-4. Each run's input, log and result are saved under `results/freecad/run-*`.
+| Volume mesh | Default analysis | Device |
+| --- | --- | --- |
+| First-order tetrahedra (Tet4) | Finite-strain neo-Hookean elasticity | CPU or CUDA |
+| Second-order tetrahedra (Tet10) without contact | Linear elasticity by default | CPU or CUDA |
+| Tet4 or Tet10 with FEM Contact | Nonlinear contact, selected automatically | CPU or CUDA |
+| Tet10 with **Nonlinear Tet10** selected | Finite-strain neo-Hookean elasticity | CPU in the panel |
+| Hex8 | Linear elasticity | CPU or CUDA |
+| Wedge6, Pyramid5, mixed first-order bricks, wedges and pyramids | Linear elasticity | CPU |
 
-For the contact example, use FreeCAD's Python console:
+Native inputs include fixed and prescribed translations, total force on
+vertices, edges or faces, face pressure, self-weight and **Contact**.
+Open [NativeContact.FCStd](examples/NativeContact.FCStd) and double-click
+**Solver MFEM** to check or rerun two-block compression. **Contact results…**
+shows the force, pressure and penetration at each accepted increment.
+See [setting up contact](docs/USER_GUIDE.md#7-native-contact) for mesh settings.
+The
+[user guide](docs/USER_GUIDE.md) covers assignments, contact restrictions,
+units, working directories and error messages. The optional **MFEM Solid**
+workbench retains the examples and advanced tools for existing documents.
+`LaunchMFEM.FCMacro` opens the checkout's tension example.
 
-```python
-import sys
-sys.path.insert(0, '/home/meysam/Work/freecad-mfem-gpu/addon')
-from mfem_freecad.example import create
-from mfem_freecad.gui import SolverPanel
-FreeCADGui.Control.showDialog(SolverPanel(create('contact')))
-```
-
-To load the full workbench without installing globally, execute in the console:
-
-```python
-exec(open('/home/meysam/Work/freecad-mfem-gpu/addon/InitGui.py').read())
-FreeCADGui.activateWorkbench('MFEMWorkbench')
-```
-
-The macro already adds the module path and registers commands. For persistent
-installation, link this project's `addon` directory into the FreeCAD user Mod
-folder as `MFEMSolid`, then restart. Keep the project layout intact: the default
-executable and examples are resolved relative to the add-on. The MFEM add-on link is installed in this machine's FreeCAD user module folder.
-
-## Your own Tet4 tutorial model
-
-- Create a FEM analysis and a **first-order tetrahedral volume mesh** in FreeCAD.
-  Set Gmsh's element order to 1. Select the mesh and use **Add MFEM solver**.
-- Select CAD faces and use **Prescribed displacement**. Zero checked components
-  fixes those directions; unchecked components remain free. Provide enough
-  constraints to remove all rigid-body motion. Native FEM fixed and constant
-  translational displacement constraints also work.
-- Select loaded faces and use **Surface force**; enter total X/Y/Z forces in N.
-  Force is distributed using reference triangle areas. Native FEM force objects
-  are supported on faces using their direction and total force. Suppressed
-  constraints are skipped. Pressure, custom amplitudes, displacement formulas
-  and flow coupling are rejected. With no mesh assigned, the solver selects
-  the sole mesh in its analysis.
-- Set Young modulus (MPa) and Poisson ratio in the solver panel. A single native
-  FEM material takes precedence. Use one material for this tutorial.
-- For contact, use **Contact between faces** to choose deformable faces and a
-  planar rigid support in the view or dropdowns. The editor shows the initial
-  gap and derives the plane automatically. Double-click the contact to edit it.
-  Mesh only the deformable body; the support defines an infinite stationary
-  rigid plane. Set contact stiffness in N/mm³ and check penalty sensitivity.
-  For two deformable bodies, choose **Deformable bodies (small sliding)** and
-  mesh both separate solids in one compound. See the two-body guide above.
-- Open **Solve / settings** or double-click the MFEM solver. Choose an executable,
-  backend, increments and tolerance. The mesh must remain unchanged during a run.
-- Successful solves automatically open FreeCAD's native result controls with
-  displacement colouring and deformation scale 1. Original body geometry and
-  old result meshes are hidden. Uncheck **Open results automatically after
-  solving** to stay in the solver panel instead.
+This is experimental engineering software. Check mesh convergence and validate
+the chosen model against independent references. The
+[frozen 0.1.0 candidate](docs/CANDIDATE_CAPABILITIES.md) records earlier
+qualification tests. Use the current source and matching binaries for the
+FEM integration described here.
 
 ## Build reproducibly
 
@@ -111,16 +90,22 @@ PYTHONPATH=/usr/lib/freecad/lib:/usr/lib/freecad/Mod/Fem python tests/freecad_wo
 PYTHONPATH=/usr/lib/freecad/lib:/usr/lib/freecad/Mod/Fem python tests/face_export.py
 ```
 
-To run the native GUI integration test on this machine:
+## Test the FEM integration
+
+On the tested Linux installation, run the following from this checkout.
+The GUI test starts its own profile, generates a mesh, exercises the real
+FEM menu, toolbar and both solve paths, saves and reopens the result, and
+compares the same model with CalculiX when `ccx` is installed. Set
+`MFEM_GMSH` to the Gmsh executable if it is outside PATH. To test a package,
+pass its top-level directory to the script.
 
 ```sh
-QT_QPA_PLATFORM=xcb LIBGL_ALWAYS_SOFTWARE=1 freecad \
-  --user-cfg "$PWD/results/test-user.cfg" \
-  --system-cfg "$PWD/results/test-system.cfg" "$PWD/tests/native_gui.FCMacro"
+bash scripts/test_native_fem.sh
+MFEM_TEST_DEVICE=cuda bash scripts/test_native_fem.sh
+bash scripts/test_fem_models.sh cpu
+# With CUDA and Netgen configured
+MFEM_TEST_NETGEN=1 bash scripts/test_fem_models.sh cpu cuda
 ```
-
-The software-rendering settings affect only the test's GUI; the solver still
-uses CUDA. The macro solves, saves a document and viewport image, then exits.
 
 ## Verified results and compatibility
 
@@ -142,22 +127,3 @@ are faster on CPU. These are local measurements, not general performance claims.
 
 Project code is MIT licensed. Dependency licensing and verified upstream sources
 are recorded in docs/ARCHITECTURE.md.
-
-## Native FEM solver menu
-
-With `addon` installed in FreeCAD's user `Mod` directory, restart FreeCAD and
-switch to **FEM**. Activate your analysis, then choose **MFEM** from the existing
-solver submenu. Double-click SolverMFEM or use **Solver Job Control** to configure
-and run it. The command adds to the active analysis, including when a document
-contains multiple analyses.
-
-Use the standard Gmsh or Netgen mesher with **first-order tetrahedra**. The solver
-uses the analysis mesh; no MFEM-specific mesh is needed. Native fixed,
-constant translational displacement and face force constraints are supported.
-Use standard FEM material objects as usual. Native pressure, general contact,
-spatial formulas and custom amplitudes remain unsupported and report errors.
-
-The [stock FreeCAD control](docs/DAILY_DEVELOPMENT_TASKS.md#2026-11-26--w41d4-native-failure-repeated-and-remaining-work-ordered)
-reproduced a VTK NumPy registration error (`KeyError: float32`) without the
-add-on. The candidate's GUI evidence covers the MFEM Solid workbench.
-Native FEM menu registration still requires a compatible stock profile.

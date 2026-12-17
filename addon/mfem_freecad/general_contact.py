@@ -12,6 +12,11 @@ def definitions(analysis, role):
     return [obj for obj in analysis.Group if getattr(obj, "MFEMContactRole", None) == role]
 
 
+def native_contacts(analysis):
+    return [obj for obj in analysis.Group if not getattr(obj, "Suppressed", False)
+            and obj.isDerivedFrom("Fem::ConstraintContact")] if analysis else []
+
+
 def _faces(references, selection=None):
     for obj, names in references:
         for name in (names,) if isinstance(names, str) else names:
@@ -81,16 +86,41 @@ def suggest_pairs(analysis, distance):
             yield a, b
 
 
-def export_pairs(analysis, pairs, elements, mesh, mapping, *, curved=False):
-    if curved:
-        from .gmsh_tet10 import OUTWARD_FACES
+def _native_contact(obj, used):
+    # Use the same order as FEM's contact mesh sets. The final face is the
+    # master. All preceding faces belong to the slave surface.
+    references = [(geo, [name]) for geo, names in obj.References
+                  for name in ([names] if isinstance(names, str) else names)]
+    name = object_name(obj)
+    if len(references) < 2:
+        raise ValueError(f"{name}: select the slave face(s), then one master face.")
+    if obj.SurfaceBehavior != "Linear" or obj.Adjust.Value or obj.EnableThermalContact:
+        raise ValueError(f"{name}: choose Linear contact, zero adjustment and no thermal contact.")
+    penalty = obj.Slope.getValueAs("MPa/mm").Value
+    if not 0 < penalty < math.inf:
+        raise ValueError(f"{name}: set a positive contact slope in MPa/mm.")
+    slave, master = obj.Name + ".slave", obj.Name + ".master"
+    used[slave] = obj, references[:-1]
+    used[master] = obj, references[-1:]
+    spec = dict(id=obj.Name, slave=slave, master=master, penalty_N_per_mm3=penalty)
+    if obj.Friction:
+        stick = obj.StickSlope.getValueAs("MPa/mm").Value
+        if not (0 <= obj.FrictionCoefficient < math.inf and 0 < stick < math.inf):
+            raise ValueError(f"{name}: set a nonnegative friction coefficient and positive stick slope.")
+        spec["friction"] = dict(coefficient=obj.FrictionCoefficient, tangential_stiffness_MPa_per_mm=stick)
+    return spec
 
-        if len(pairs) != 1:
-            raise ValueError("Nonlinear Tet10 contact requires one explicit pair.")
+
+def export_pairs(analysis, pairs, elements, mesh, mapping, *, curved=False):
+    from .gmsh_tet10 import OUTWARD_FACES, matches_normal
+
     surfaces = set(definitions(analysis, "Surface"))
     specs, used = [], {}
     paired = set()
     for pair in pairs:
+        if pair.isDerivedFrom("Fem::ConstraintContact"):
+            specs.append(_native_contact(pair, used))
+            continue
         if pair.Slave not in surfaces or pair.Master not in surfaces or pair.Slave == pair.Master:
             raise ValueError(f"{pair.Label}: choose two distinct contact sets in this analysis.")
         key = frozenset((pair.Slave.Name, pair.Master.Name))
@@ -101,7 +131,7 @@ def export_pairs(analysis, pairs, elements, mesh, mapping, *, curved=False):
         if not math.isfinite(penalty) or penalty <= 0 or not math.isfinite(distance) or distance < 0:
             raise ValueError(f"{pair.Label}: invalid contact penalty or search distance.")
         for surface in (pair.Slave, pair.Master):
-            used[surface.Name] = surface
+            used[surface.Name] = surface, surface.References
         spec = dict(id=pair.Name, slave=pair.Slave.Name, master=pair.Master.Name,
                     penalty_N_per_mm3=penalty, search_distance_mm=distance)
         if str(pair.FrictionLaw) == "Coulomb":
@@ -119,26 +149,50 @@ def export_pairs(analysis, pairs, elements, mesh, mapping, *, curved=False):
                      if curved else tet[:face] + tet[face + 1:])
             owners.setdefault(frozenset(facet[:3]), []).append((frozenset(facet), (row, face)))
     exterior = [rows[0] for rows in owners.values() if len(rows) == 1]
+    points = mesh.Nodes
+    coordinates = {row: points[node] for node, row in mapping.items()}
+
+    def same_side(ref, face):
+        row, local = ref
+        tet = elements[row]["nodes"] if curved else elements[row]
+        return matches_normal(face, *(coordinates[tet[i]] for i in OUTWARD_FACES[local][:3]),
+                              coordinates[tet[local]])
+
     sets = []
-    for name, surface in used.items():
+    for name, (surface, references) in used.items():
         faces = set()
-        for _, face in _faces(surface.References, surface):
+        for _, face in _faces(references, surface):
             nodes = set(mesh.getNodesByFace(face))
             if not nodes or not nodes <= mapping.keys():
                 raise ValueError(f"{surface.Label}: each selected CAD face needs nodes in the volume mesh.")
             group = {mapping[node] for node in nodes}
             rows = {row for nodes, row in exterior if nodes <= group}
+            if surface.isDerivedFrom("Fem::ConstraintContact"):
+                rows = {ref for ref in rows if same_side(ref, face)}
             if not rows:
-                raise ValueError(f"{surface.Label}: each selected CAD face needs exterior mesh facets.")
+                raise ValueError(f"{surface.Label}: each selected CAD face needs exterior mesh facets. "
+                                 "Mesh both solids in one compound. Turn off Gmsh Coherence Mesh or Netgen Glue and remesh.")
             faces.update(rows)
         if not faces:
             raise ValueError(f"{object_name(surface)}: select exterior CAD faces.")
-        if curved and len(faces) != 1:
-            raise ValueError(f"{surface.Label}: nonlinear Tet10 contact requires one Tri6 facet per set.")
         sets.append(dict(id=name, faces=[dict(element=row, face=face) for row, face in sorted(faces)]))
-    if curved:
-        facets = {(row, face): nodes for nodes, (row, face) in exterior}
-        slave, master = (facets[ref["element"], ref["face"]] for surface in sets for ref in surface["faces"])
-        if slave & master:
-            raise ValueError("Nonlinear Tet10 contact requires disjoint master and slave nodes.")
+    by_name = {s["id"]: {(f["element"], f["face"]) for f in s["faces"]} for s in sets}
+    facets = {(row, face): nodes for nodes, (row, face) in exterior}
+    for spec in specs:
+        slave_faces, master_faces = by_name[spec["slave"]], by_name[spec["master"]]
+        if slave_faces & master_faces:
+            raise ValueError(f"{spec['id']}: select distinct exterior mesh faces on the two contact sides.")
+        if curved or "search_distance_mm" not in spec:
+            slave_nodes = set().union(*(facets[face] for face in slave_faces))
+            if any(slave_nodes.intersection(facets[face]) for face in master_faces):
+                raise ValueError(f"{spec['id']}: contact requires disjoint master and slave nodes. "
+                                 "Turn off Gmsh Coherence Mesh or Netgen Glue and remesh both solids in one compound.")
+        if "search_distance_mm" not in spec:
+            # FreeCAD's linear contact object has no search radius. Pad by
+            # one local facet diameter so two parallel faces remain candidates
+            # after a step closes the initial gap. This does not adjust the gap.
+            spec["search_distance_mm"] = max(
+                (coordinates[a] - coordinates[b]).Length
+                for ref in slave_faces | master_faces for a, b in combinations(facets[ref], 2)
+            )
     return dict(type="surface_pairs", surfaces=sets, pairs=specs)

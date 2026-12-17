@@ -40,8 +40,8 @@ if [[ $variant == cuda ]]; then
 fi
 mkdir "$stage/mfem_freecad" "$stage/examples"
 cp "$root"/addon/Init{,Gui}.py "$root/LICENSE" "$stage/"
-cp "$root"/addon/mfem_freecad/*.py "$stage/mfem_freecad/"
-cp "$root"/examples/*.json "$stage/examples/"
+cp "$root"/addon/mfem_freecad/*.{py,svg} "$stage/mfem_freecad/"
+cp "$root"/examples/*.json "$root/examples/NativeCantilever.FCStd" "$root/examples/NativeContact.FCStd" "$stage/examples/"
 
 python3 - "$stage" "$version" "$variant" <<'PY'
 import json

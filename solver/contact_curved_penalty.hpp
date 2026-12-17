@@ -4,6 +4,8 @@
 #include "contact_penalty.hpp"
 #include "contact_tri6.hpp"
 
+#include <map>
+
 namespace contact_search {
 namespace detail {
 
@@ -19,6 +21,58 @@ struct CurvedMaster {
   std::size_t row;
   tri6::Nodes nodes;
   double scale;
+
+  // X is a convex combination of six quadratic Bezier controls. A fixed
+  // parametric derivative D is a convex combination of its three corner
+  // values. A normal projection needs (X - query).D = 0. If all 6 x 3
+  // products are positive the costly closest-point search cannot contribute.
+  // The three derivative directions reduce to inward edge normals on flat
+  // triangles. This bound also covers curved facets and shared edges.
+  struct Bound {
+    Vector direction;
+    double lower, norm;
+  };
+  std::array<std::array<Bound, 3>, 3> bounds;
+
+  CurvedMaster(std::size_t index, const tri6::Nodes &local) : row(index), nodes(local), scale(0) {
+    auto controls = nodes;
+    for (int i = 0; i < 3; ++i)
+      for (int d = 0; d < 3; ++d)
+        controls[3 + i][d] = 2 * nodes[3 + i][d] - 0.5 * (nodes[i][d] + nodes[(i + 1) % 3][d]);
+    for (const auto &node : controls) {
+      const auto edge = subtract(node, nodes[0]);
+      scale = std::max(scale, std::hypot(edge[0], edge[1], edge[2]));
+    }
+    const auto a = subtract(nodes[1], nodes[0]), b = subtract(nodes[2], nodes[0]);
+    const double aa = dot3(a, a), ab = dot3(a, b), bb = dot3(b, b);
+    for (int i = 0; i < 3; ++i) {
+      const auto corner = tri6::evaluate_surface(nodes, i == 1, i == 2);
+      for (int d = 0; d < 3; ++d) {
+        const double u = corner.tangent_u[d], v = corner.tangent_v[d];
+        bounds[0][i].direction[d] = bb * u - ab * v;
+        bounds[1][i].direction[d] = aa * v - ab * u;
+        bounds[2][i].direction[d] = (ab - bb) * u + (ab - aa) * v;
+      }
+      for (auto &edge : bounds) {
+        auto &bound = edge[i];
+        bound.norm = std::sqrt(dot3(bound.direction, bound.direction));
+        bound.lower = std::numeric_limits<double>::infinity();
+        for (const auto &control : controls)
+          bound.lower = std::min(bound.lower, dot3(subtract(control, nodes[0]), bound.direction));
+      }
+    }
+  }
+
+  bool may_project(const Vector &query) const {
+    const auto offset = subtract(query, nodes[0]);
+    const double tolerance = 2e-10 * (scale + std::sqrt(dot3(offset, offset)));
+    for (const auto &edge : bounds)
+      if (std::all_of(edge.begin(), edge.end(), [&](const Bound &b) {
+            return b.lower - dot3(offset, b.direction) > tolerance * b.norm;
+          }))
+        return false;
+    return true;
+  }
 };
 
 template <class Visit>
@@ -45,13 +99,7 @@ void visit_curved_contact(const job_reader::SurfaceContact &contact,
       facets.reserve(end - begin);
       for (auto candidate = begin; candidate != end; ++candidate) {
         const auto row = candidate->second;
-        const auto nodes = local_tri6(master[row], positions, origin);
-        double scale = 0;
-        for (const auto &node : nodes) {
-          const auto edge = subtract(node, nodes[0]);
-          scale = std::max(scale, std::hypot(edge[0], edge[1], edge[2]));
-        }
-        facets.push_back({row, nodes, scale});
+        facets.emplace_back(row, local_tri6(master[row], positions, origin));
       }
       const auto samples = curved_surface_quadrature(local_tri6(slave[s], positions, origin));
       for (std::size_t j = 0; j < samples.size(); ++j) {
@@ -60,6 +108,8 @@ void visit_curved_contact(const job_reader::SurfaceContact &contact,
         const CurvedMaster *closest = nullptr;
         Tri6Projection best{};
         for (const auto &facet : facets) {
+          if (!facet.may_project(q.point))
+            continue;
           const auto projection = closest_point_curved(facet.nodes, q.point);
           const auto &p = projection.surface;
           constexpr double epsilon = 64 * std::numeric_limits<double>::epsilon();
@@ -77,6 +127,52 @@ void visit_curved_contact(const job_reader::SurfaceContact &contact,
           if (!closest || projection.distance_mm < best.distance_mm - tie) {
             closest = &facet;
             best = projection;
+          }
+        }
+        // On a C0 master mesh, a crease can leave a narrow region
+        // between the normal footprints of adjacent triangles. Their
+        // constrained minima then coincide on the common edge. Keep one
+        // projection there, but never extend an unpaired outer edge.
+        if (!closest && facets.size() > 1) {
+          struct EdgeProjection {
+            const CurvedMaster *facet;
+            Tri6Projection projection;
+            double transverse;
+          };
+          std::map<std::size_t, EdgeProjection> edges;
+          for (const auto &facet : facets) {
+            const auto projection = closest_point_curved(facet.nodes, q.point);
+            const auto &p = projection.surface;
+            if (!oriented_for_contact(dot3(q.normal, p.normal), pair.self_contact))
+              continue;
+            const double barycentric[] = {1 - p.uv[0] - p.uv[1], p.uv[0], p.uv[1]};
+            for (int k = 0; k < 3; ++k) {
+              if (barycentric[k] > 1e-13 || barycentric[(k + 1) % 3] < 1e-13 ||
+                  barycentric[(k + 2) % 3] < 1e-13)
+                continue;
+              const auto mid = master[facet.row].nodes[3 + (k + 1) % 3];
+              const auto tangent = tri6::cross(subtract(q.point, p.point), p.normal);
+              const double transverse = std::hypot(tangent[0], tangent[1], tangent[2]);
+              const auto [it, first] = edges.emplace(mid, EdgeProjection{&facet, projection, transverse});
+              if (first || (closest && projection.distance_mm >= best.distance_mm))
+                continue;
+              const auto &other = it->second;
+              const auto delta = subtract(p.point, other.projection.surface.point);
+              if (std::hypot(delta[0], delta[1], delta[2]) > 1e-10 * facet.scale)
+                continue;
+              closest = transverse < other.transverse ? &facet : other.facet;
+              best = transverse < other.transverse ? projection : other.projection;
+              if (best.distance_mm > 0 && best.gap_mm < 0 && other.projection.gap_mm < 0 && projection.gap_mm < 0) {
+                // The normal cone at a crease contains the separation vector.
+                // Using that vector makes the traction continuous on both sides.
+                const auto offset = subtract(q.point, best.surface.point);
+                best.gap_mm = -best.distance_mm;
+                for (int d = 0; d < 3; ++d)
+                  best.surface.normal[d] = offset[d] / best.gap_mm;
+                const auto &uv = best.surface.uv;
+                best.shared_edge = uv[0] < 1e-13 ? 1 : (uv[1] < 1e-13 ? 2 : 0);
+              }
+            }
           }
         }
         if (!closest || static_cast<long double>(best.gap_mm) + pair.initial_gap_offset_mm >= 0)
@@ -108,6 +204,9 @@ inline NormalContactSample<6> curved_normal_sample(ContactSampleId id, const job
                                curved_stencil(master, positions, point), {}, {}, {},
                                projection.gap_mm, sample.area_weight_mm2, pair.penalty_N_per_mm3,
                                interior, pair.initial_gap_offset_mm};
+  active.edge = projection.shared_edge;
+  if (active.edge >= 0)
+    active.edge_normal = wide(point.normal);
   const auto origin = wide(positions[master.nodes[0]]);
   std::array<WidePosition, 6> x{};
   for (int a = 1; a < 6; ++a)

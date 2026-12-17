@@ -28,6 +28,9 @@ def latest_result(solver):
     result = getattr(solver, "LastResultObject", None)
     if result is not None:
         return result
+    if "LastResultObject" in solver.PropertiesList:
+        # Deleted or purged. Another MFEM solver can share this analysis.
+        return None
     # Older files only stored the JSON path. Identify an unambiguous native result.
     analysis = analysis_for(solver)
     if not analysis or not getattr(solver, "LastResult", ""):

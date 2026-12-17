@@ -2,11 +2,12 @@
 from pathlib import Path
 
 import FreeCAD as App
-from .package_runtime import MANIFEST, PROJECT, default_executable
+from .package_runtime import MANIFEST, PROJECT
 
 
 class Proxy:
     Type = "Fem::SolverMFEM"
+    BaseType = "Fem::FemSolverObjectPython"
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -22,6 +23,25 @@ class Proxy:
 
     def onDocumentRestored(self, obj):
         nonlinear_properties(obj)
+        solver_properties(obj, require_material=False)
+
+    def createMachine(self, obj, directory, testmode=False):
+        from .machine import Machine
+
+        return Machine(obj, directory, testmode)
+
+    def editSupported(self):
+        return False
+
+    def isSupported(self, equation):
+        # Solid mechanics is intrinsic to MFEM. No separate equation object.
+        return False
+
+    def onChanged(self, obj, name):
+        if (name in ("UseFallbackMaterial", "AnalysisMode") and "Restore" not in obj.State
+                and {"UseFallbackMaterial", "YoungModulus", "RecordAcceptedSubincrements",
+                     "ContactPenalty", "AnalysisMode"}.issubset(obj.PropertiesList)):
+            editor_modes(obj)
 
 
 class BoundaryProxy(Proxy):
@@ -49,7 +69,7 @@ def nonlinear_properties(obj):
     group = "Nonlinear Tet10"
     controls = (
         ("Enumeration", "AnalysisMode", ["Default", "Nonlinear Tet10"],
-         "Use the default analysis for the mesh, or CPU Tet10 neo-Hookean elasticity."),
+         "Default automatically uses nonlinear elasticity for Tet4 and for Tet10 with FEM Contact."),
         ("String", "LoadSchedule", "",
          'Optional JSON load_steps array. Each step has increments and curve [fraction, factor] points.'),
         ("Bool", "AdaptiveIncrements", False, "Enable adaptive step fractions."),
@@ -65,23 +85,62 @@ def nonlinear_properties(obj):
             prop(obj, kind, name, default, group, help_text)
 
 
-def make_solver(doc, analysis=None, mesh=None):
+def editor_modes(obj):
+    for name in ("YoungModulus", "PoissonRatio"):
+        obj.setEditorMode(name, 0 if obj.UseFallbackMaterial else 2)
+    for name in ("AdaptiveIncrements", "MinIncrement", "MaxIncrement",
+                 "IncrementGrowth", "MaxCutbacks", "RecordAcceptedSubincrements"):
+        obj.setEditorMode(name, 0 if obj.AnalysisMode == "Nonlinear Tet10" else 2)
+    # These are editable with units and adequate precision in Job Control.
+    for name in ("RelativeTolerance", "AbsoluteTolerance", "PlaneNormal", "PlaneOffset", "ContactPenalty"):
+        obj.setEditorMode(name, 0 if obj.UseFallbackMaterial else 2)
+
+
+def solver_properties(obj, *, require_material):
+    # Saved examples and older FCStd files may use the solver's material.
+    if "UseFallbackMaterial" not in obj.PropertiesList:
+        prop(obj, "Bool", "UseFallbackMaterial", not require_material, "Material",
+             "Use the solver's elastic properties only if no solid FEM material is assigned.")
+    if "OpenResults" not in obj.PropertiesList:
+        prop(obj, "Bool", "OpenResults", True, "Results",
+             "Open FreeCAD's mechanical result controls after a successful task-panel solve.")
+    editor_modes(obj)
+    obj.setEditorMode("LastResult", 1)
+    if "LastResultObject" in obj.PropertiesList:
+        obj.setEditorMode("LastResultObject", 1)
+    if not obj.OutputDirectory and "WorkingDirectory" in obj.PropertiesList:
+        obj.setEditorMode("OutputDirectory", 2)
+
+
+def make_solver(doc, analysis=None, mesh=None, *, require_material=False):
     import ObjectsFem
 
     if analysis is None:
-        analysis = next(
-            (o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")), None
-        )
+        choices = [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")]
+        if App.GuiUp:
+            import FemGui
+
+            active = FemGui.getActiveAnalysis()
+            if active in choices:
+                analysis = active
+        if analysis is None and mesh is not None:
+            analysis = next((o for o in choices if mesh in o.Group), None)
+        if analysis is None and len(choices) > 1:
+            raise ValueError("Activate the FEM analysis that should contain this solver.")
+        if analysis is None and choices:
+            analysis = choices[0]
     if analysis is None:
         analysis = ObjectsFem.makeAnalysis(doc, "MFEMAnalysis")
+    if analysis.Document != doc or (mesh is not None and mesh.Document != doc):
+        raise ValueError("Use a mesh and analysis in the same document as the solver.")
     obj = doc.addObject("Fem::FemSolverObjectPython", "SolverMFEM")
     Proxy(obj)
-    prop(obj, "Link", "Mesh", mesh)
+    prop(obj, "Link", "Mesh", mesh, doc="Input volume mesh in this analysis. Leave empty to detect the only mesh.")
     prop(obj, "Pressure", "YoungModulus", "1000 MPa", "Material")
     prop(obj, "Float", "PoissonRatio", 0.3, "Material")
-    prop(obj, "Enumeration", "Device", ["cpu", "cuda"])
-    prop(obj, "Integer", "LoadSteps", 10)
-    prop(obj, "Integer", "MaxNewtonIterations", 30)
+    prop(obj, "Enumeration", "Device", ["cpu", "cuda"], doc="CPU or a compatible NVIDIA CUDA device.")
+    prop(obj, "Integer", "LoadSteps", 10, doc="Number of increments for nonlinear solves.")
+    prop(obj, "Integer", "MaxNewtonIterations", 30, doc="Newton iteration limit for each nonlinear increment.")
     nonlinear_properties(obj)
     prop(obj, "Float", "RelativeTolerance", 1e-8)
     prop(
@@ -91,19 +150,13 @@ def make_solver(doc, analysis=None, mesh=None):
         1e-9,
         doc="Absolute force residual tolerance (N)",
     )
-    candidates = [default_executable("mfem-solid", mode) for mode in ("cuda", "cpu")]
-    prop(
-        obj,
-        "File",
-        "Executable",
-        "" if MANIFEST.is_file() else str(next((p for p in candidates if p.exists()), candidates[0])),
-    )
+    prop(obj, "File", "Executable", "", doc="Leave empty to select the solver for the chosen device.")
     output = (
         Path(App.getUserAppDataDir()) / "MFEM" / "results"
         if MANIFEST.is_file()
         else PROJECT / "results/freecad"
     )
-    prop(obj, "Path", "OutputDirectory", str(output))
+    prop(obj, "Path", "OutputDirectory", "" if require_material else str(output))
     prop(obj, "Vector", "PlaneNormal", App.Vector(0, 0, 1), "Contact")
     prop(
         obj,
@@ -122,6 +175,7 @@ def make_solver(doc, analysis=None, mesh=None):
         "Penalty in N/mm^3; increase and verify penetration convergence",
     )
     prop(obj, "String", "LastResult", "", "Results")
+    solver_properties(obj, require_material=require_material)
     analysis.addObject(obj)
     if App.GuiUp:
         from .gui import ViewProvider

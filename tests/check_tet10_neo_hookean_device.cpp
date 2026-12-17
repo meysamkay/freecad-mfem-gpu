@@ -87,11 +87,22 @@ int main(int argc, char **argv) {
     inverted(i) = -2 * p[0];
   }
   const auto reference = tet10::neo_hookean::assemble(job, u, true);
-  const DeviceOperator device_operator(job, u);
+  DeviceOperator device_operator(job, u);
   device_operator.Residual(force);
   device_operator.Mult(direction, action);
   const double force_error = relative_error(force, reference.residual);
   const double tangent_error = relative_error(action, host_action(*reference.tangent, direction));
+  // The Chebyshev preconditioner needs the current tangent diagonal, including
+  // shared midside degrees of freedom and the two different material laws.
+  mfem::Vector diagonal(size), expected(size);
+  device_operator.AssembleDiagonal(diagonal);
+  reference.tangent->GetDiag(expected);
+  const double diagonal_error = relative_error(diagonal, expected);
+  u = 0.0;
+  device_operator.Update(u);
+  device_operator.AssembleDiagonal(diagonal);
+  tet10::neo_hookean::assemble(job, u, true).tangent->GetDiag(expected);
+  const double updated_error = relative_error(diagonal, expected);
   bool rejected = false;
   try {
     const DeviceOperator invalid(job, inverted);
@@ -100,10 +111,13 @@ int main(int argc, char **argv) {
   }
 
   constexpr double tolerance = 1e-12;
-  const bool pass = force_error <= tolerance && tangent_error <= tolerance && rejected;
+  const bool pass = force_error <= tolerance && tangent_error <= tolerance &&
+                    diagonal_error <= tolerance && updated_error <= tolerance && rejected;
   std::cout << (pass ? "PASS " : "FAIL ") << backend << " deformed Tet10 neo-Hookean parity\n"
             << "  residual relative L2: " << force_error << '\n'
             << "  tangent action relative L2: " << tangent_error << '\n'
+            << "  deformed diagonal relative L2: " << diagonal_error << '\n'
+            << "  updated diagonal relative L2: " << updated_error << '\n'
             << "  relative tolerance: " << tolerance << '\n'
             << "  inverted deformation rejected: " << rejected << '\n';
   return pass ? 0 : 1;

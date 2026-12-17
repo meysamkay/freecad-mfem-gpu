@@ -109,7 +109,7 @@ public:
     for (std::size_t i = 0; i < free_direction.size(); ++i)
       for (int d = 0; d < 3; ++d)
         free_direction[i][d] = mask[3 * i + d] ? 0.0 : x[3 * i + d];
-    add(contact_search::apply_normal_contact_tangent(cache(coords, u).state, free_direction), output);
+    add(contact_search::apply_normal_contact_tangent(cache(coords, u).state, free_direction, true), output);
     normal_tangent_ = true;
     if (friction_)
       add(frictional_tangent(coords, u, free_direction), output);

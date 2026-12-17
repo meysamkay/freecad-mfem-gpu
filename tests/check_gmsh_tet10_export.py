@@ -22,7 +22,8 @@ def triangle_edges(nodes):
     return frozenset(((frozenset((a, b)), ab), (frozenset((b, c)), bc), (frozenset((c, a)), ca)))
 
 
-def mesh_cylinder(doc, analysis, shape, output, mesher):
+def mesh_cylinder(doc, analysis, shape, output, mesher, *, order="2nd", contact=False,
+                  gmsh_sizes=(0.6, 0.8)):
     if mesher == "netgen":
         from femmesh.netgentools import NetgenTools
 
@@ -30,6 +31,8 @@ def mesh_cylinder(doc, analysis, shape, output, mesher):
         mesh.Shape = shape
         mesh.SecondOrder, mesh.SecondOrderLinear = True, False
         mesh.Glue, mesh.MaxSize, mesh.EndStep = False, 0.8, "OptimizeVolume"
+        if contact:
+            mesh.MinSize = 0.3
         analysis.addObject(mesh)
         doc.recompute()
         netgen = NetgenTools(mesh)
@@ -43,8 +46,10 @@ def mesh_cylinder(doc, analysis, shape, output, mesher):
     else:
         assert mesher == "gmsh", mesher
         mesh = ObjectsFem.makeMeshGmsh(doc, "Mesh")
-        mesh.Shape, mesh.ElementOrder, mesh.SecondOrderLinear = shape, "2nd", False
-        mesh.CharacteristicLengthMin, mesh.CharacteristicLengthMax = 0.6, 0.8
+        mesh.Shape, mesh.ElementOrder, mesh.SecondOrderLinear = shape, order, False
+        if contact:
+            mesh.CoherenceMesh = False
+        mesh.CharacteristicLengthMin, mesh.CharacteristicLengthMax = gmsh_sizes
         analysis.addObject(mesh)
         doc.recompute()
         gmsh = GmshTools(mesh)

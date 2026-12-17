@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 import json
+import math
 from pathlib import Path
 from sys import float_info
-import uuid
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui
@@ -11,10 +11,13 @@ try:
     from PySide import QtWidgets
 except ImportError:
     QtWidgets = QtGui
-from .model import make_solver, make_boundary, prop, PROJECT
-from .package_runtime import MANIFEST, solid_executable
-from .bridge import analysis_for, export_job, import_result
+from .analysis_summary import boundary_info, material_info, mesh_info
+from .model import make_solver, make_boundary
+from .native_loads import check_restraints
+from .runner import Run
+from .bridge import analysis_for, export_job, input_meshes, solid_materials
 from .contact import object_name
+from .general_contact import native_contacts
 from .material_calibration import calibration_text, normalized, set_calibration
 from .result_data import ResultDataPanel, latest_result
 
@@ -26,7 +29,18 @@ class ViewProvider:
     def attach(self, view):
         self.Object = view.Object
 
+    def getIcon(self):
+        from .integration import ICON
+
+        return ICON
+
     def setEdit(self, view, mode=0):
+        if mode != 0 or Gui.Control.activeDialog():
+            return False
+        import FemGui
+        analysis = analysis_for(view.Object)
+        if analysis is not None:
+            FemGui.setActiveAnalysis(analysis)
         Gui.Control.showDialog(SolverPanel(view.Object))
         return True
 
@@ -35,7 +49,8 @@ class ViewProvider:
         return True
 
     def doubleClicked(self, view):
-        Gui.Control.showDialog(SolverPanel(view.Object))
+        if not Gui.Control.activeDialog():
+            Gui.getDocument(view.Object.Document.Name).setEdit(view.Object.Name)
         return True
 
     def getDisplayModes(self, obj):
@@ -514,60 +529,124 @@ class SolverPanel:
         self.document = solver.Document
         self.document_name = self.document.Name
         self.solver_name = solver.Name
-        self.run_mesh = solver.Mesh
-        self.run_analysis = analysis_for(solver)
         self.process = None
         self.running = False
         self.cancelled = False
         self.form_alive = True
         self.form = QtWidgets.QWidget()
         self.form.destroyed.connect(self.form_destroyed)
-        self.form.setWindowTitle("MFEM solid solver")
+        from .integration import ICON
+        self.form.setWindowIcon(QtGui.QIcon(ICON))
+        self.form.setObjectName("MFEMSolverPanel")
+        self.analysis = analysis_for(solver)
+        self.form.setWindowTitle("Solver MFEM")
         layout = QtWidgets.QVBoxLayout(self.form)
-        form = QtWidgets.QFormLayout()
-        layout.addLayout(form)
-        note = QtWidgets.QLabel(
-            "Tetrahedra, Hex8, Wedge6 and Pyramid5. Wedge, pyramid and mixed linear meshes use CPU.\n"
-            "Nonlinear Tet10 requires a Tet10 mesh and CPU. Units: mm, N, MPa."
-        )
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        analysis = analysis_for(solver)
-        self.meshes = [
-            o
-            for o in (analysis.Group if analysis else ())
-            if hasattr(o, "FemMesh") and not o.Name.startswith("MFEMResultMesh")
-        ]
+        layout.setContentsMargins(2, 2, 2, 2)
+        self.settings = QtWidgets.QWidget()
+        layout.addWidget(self.settings)
+        settings = QtWidgets.QVBoxLayout(self.settings)
+        settings.setContentsMargins(0, 0, 0, 0)
+
+        title = QtWidgets.QLabel(self.analysis.Label if self.analysis else "No FEM analysis")
+        title.setTextFormat(QtCore.Qt.PlainText)
+        title.setWordWrap(True)
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        settings.addWidget(title)
+        form = self.make_form(settings)
+        self.meshes = input_meshes(self.analysis)
         self.mesh = QtWidgets.QComboBox()
-        for o in self.meshes:
-            self.mesh.addItem(o.Label)
+        self.mesh.setObjectName("MFEMMesh")
+        self.mesh.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.mesh.setMinimumContentsLength(9)
+        self.mesh.setPlaceholderText("Select a mesh" if self.meshes else "No mesh")
+        for obj in self.meshes:
+            self.mesh.addItem(obj.Label)
         if solver.Mesh in self.meshes:
             self.mesh.setCurrentIndex(self.meshes.index(solver.Mesh))
-        elif len(self.meshes) != 1:
+        elif len(self.meshes) == 1:
+            self.mesh.setCurrentIndex(0)
+        else:
             self.mesh.setCurrentIndex(-1)
-        form.addRow("Volume mesh", self.mesh)
+        self.mesh.setEnabled(bool(self.meshes))
+        form.addRow("Mesh", self.mesh)
+        self.mesh_info = self.detail()
+        form.addRow("", self.mesh_info)
+        self.material_info = self.detail()
+        self.material_info.setObjectName("MFEMMaterial")
+        form.addRow("Material", self.material_info)
+        for label, entries, empty in boundary_info(self.analysis):
+            if entries or empty:
+                info = self.detail()
+                text = ", ".join(entries[:3]) or empty
+                if len(entries) > 3:
+                    text += f" and {len(entries) - 3} more"
+                info.setText(text)
+                info.setToolTip("\n".join(entries))
+                info.setObjectName("MFEM" + label)
+                form.addRow(label, info)
+        if App.GuiUp:
+            settings.addWidget(self.native_menu())
         self.analysis_mode = QtWidgets.QComboBox()
         self.analysis_mode.addItems(solver.getEnumerationsOfProperty("AnalysisMode"))
         self.analysis_mode.setCurrentText(str(solver.AnalysisMode))
-        form.addRow("Analysis mode", self.analysis_mode)
+        self.analysis_mode.setToolTip("Default uses nonlinear elasticity for Tet4 and for Tet10 with "
+                                      "FEM Contact. Other meshes use linear elasticity.")
         self.device = QtWidgets.QComboBox()
         self.device.addItems(["cpu", "cuda"])
+        font = self.device.font()
+        font.setCapitalization(QtGui.QFont.AllUppercase)
+        self.device.setFont(font)
+        self.device.setToolTip("CPU is available on all installations. CUDA requires a compatible NVIDIA GPU and solver.")
         self.device.setCurrentText(str(solver.Device))
-        form.addRow("Compute device", self.device)
-        self.young = spin(solver.YoungModulus.getValueAs("MPa").Value, 0.000001)
-        form.addRow("Young modulus (MPa)", self.young)
-        self.nu = spin(solver.PoissonRatio, -0.99, 0.489, 4)
-        form.addRow("Poisson ratio", self.nu)
+        form = self.make_form(settings)
+        form.addRow("Analysis", self.analysis_mode)
+        form.addRow("Device", self.device)
+        self.mode_info = self.detail()
+        self.mode_info.setObjectName("MFEMAnalysisInfo")
+        settings.addWidget(self.mode_info)
+
+        self.advanced_toggle = QtWidgets.QToolButton()
+        self.advanced_toggle.setObjectName("MFEMAdvanced")
+        self.advanced_toggle.setText("Advanced settings")
+        self.advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.advanced_toggle.setAutoRaise(True)
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        settings.addWidget(self.advanced_toggle)
+        self.advanced = QtWidgets.QWidget()
+        self.advanced.hide()
+        settings.addWidget(self.advanced)
+        self.advanced_toggle.toggled.connect(self.advanced.setVisible)
+        self.advanced_toggle.toggled.connect(lambda on: self.advanced_toggle.setArrowType(
+            QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow))
+        advanced = QtWidgets.QVBoxLayout(self.advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        self.fallback = solver.UseFallbackMaterial and not solid_materials(self.analysis)
+        if self.fallback:
+            legacy = self.make_form(advanced)
+            self.young = spin(solver.YoungModulus.getValueAs("MPa").Value, 0.000001)
+            legacy.addRow("Young's modulus (MPa)", self.young)
+            self.nu = spin(solver.PoissonRatio, -0.999999, 0.499999, 6)
+            legacy.addRow("Poisson ratio", self.nu)
+            self.original_young, self.original_nu = self.young.value(), self.nu.value()
+        self.newton = QtWidgets.QWidget()
+        advanced.addWidget(self.newton)
+        form = self.make_form(self.newton, widget=True)
         self.steps = QtWidgets.QSpinBox()
-        self.steps.setRange(1, 10000)
+        self.steps.setRange(1, 2147483647)
         self.steps.setValue(solver.LoadSteps)
         form.addRow("Load increments", self.steps)
         self.iters = QtWidgets.QSpinBox()
-        self.iters.setRange(1, 1000)
+        self.iters.setRange(1, 2147483647)
         self.iters.setValue(solver.MaxNewtonIterations)
-        form.addRow("Newton iteration limit", self.iters)
+        form.addRow("Newton limit", self.iters)
+        form = self.make_form(advanced)
         self.tolerance = QtWidgets.QLineEdit(str(solver.RelativeTolerance))
-        form.addRow("Relative force tolerance", self.tolerance)
+        form.addRow("Relative tolerance", self.tolerance)
+        self.absolute = QtWidgets.QLineEdit(str(solver.AbsoluteTolerance))
+        form.addRow("Absolute (N)", self.absolute)
         self.nonlinear_controls = QtWidgets.QGroupBox("Nonlinear Tet10 increments")
         nonlinear_form = QtWidgets.QFormLayout(self.nonlinear_controls)
         self.adaptive_increments = QtWidgets.QCheckBox("Enable adaptive increments")
@@ -580,8 +659,8 @@ class SolverPanel:
         locale = QtCore.QLocale.c()
         locale.setNumberOptions(QtCore.QLocale.RejectGroupSeparator)
         for label, field, lower, upper in (
-            ("Minimum increment (step fraction)", self.min_increment, 0, 1),
-            ("Maximum increment (step fraction)", self.max_increment, 0, 1),
+            ("Minimum step fraction", self.min_increment, 0, 1),
+            ("Maximum step fraction", self.max_increment, 0, 1),
             ("Increment growth factor", self.increment_growth, 1, float_info.max),
         ):
             validator = QtGui.QDoubleValidator(lower, upper, -1, field)
@@ -593,81 +672,215 @@ class SolverPanel:
         validator = QtGui.QIntValidator(0, 2**31 - 1, self.max_cutbacks)
         validator.setLocale(locale)
         self.max_cutbacks.setValidator(validator)
-        nonlinear_form.addRow("Maximum cutbacks per increment", self.max_cutbacks)
+        nonlinear_form.addRow("Cutbacks per increment", self.max_cutbacks)
         self.record_accepted_subincrements = QtWidgets.QCheckBox("Record accepted subincrements")
         self.record_accepted_subincrements.setChecked(solver.RecordAcceptedSubincrements)
         nonlinear_form.addRow(self.record_accepted_subincrements)
-        form.addRow(self.nonlinear_controls)
-        self.analysis_mode.currentTextChanged.connect(self.update_nonlinear_controls)
-        self.normal = QtWidgets.QLineEdit(", ".join(str(x) for x in solver.PlaneNormal))
-        form.addRow("Plane normal (x, y, z)", self.normal)
-        self.offset = spin(solver.PlaneOffset.Value)
-        form.addRow("Plane offset (mm)", self.offset)
-        self.penalty = spin(solver.ContactPenalty, 0.000001)
-        form.addRow("Contact penalty (N/mm³)", self.penalty)
-        self.contacts = [o for o in (analysis.Group if analysis else ())
+        advanced.addWidget(self.nonlinear_controls)
+        self.contacts = [o for o in (self.analysis.Group if self.analysis else ())
                          if getattr(o, "Kind", "") == "Contact"]
-        paired = any(getattr(o, "MasterFace", None) for o in self.contacts)
-        deformable = any(getattr(o, "ContactType", "") == "Deformable bodies (small sliding)" for o in self.contacts)
-        if paired:
-            from .contact import contact_plane
-            pair = next(o for o in self.contacts if getattr(o, "MasterFace", None))
-            try:
-                normal, offset, _ = contact_plane(pair.References, pair.MasterFace)
-                self.normal.setText(", ".join(f"{v:.8g}" for v in normal))
-                self.offset.setValue(offset)
-            except ValueError:
-                pass  # The contact editor/exporter provides the corrective message.
-            self.normal.setEnabled(False)
-            self.offset.setEnabled(False)
-            self.normal.setToolTip("Reference normal from the selected face. Deformable contact uses relative motion of both sides." if deformable else "Calculated from the rigid support face when the job is exported.")
-        contact_button = QtWidgets.QPushButton("Set up / edit contact faces…")
-        contact_button.clicked.connect(self.edit_contact)
-        form.addRow(contact_button)
-        self.exe = QtWidgets.QLineEdit(solver.Executable)
-        if MANIFEST.is_file():
-            self.exe.setPlaceholderText("Use installed solver for the selected device")
-        form.addRow("Solver executable", self.exe)
-        self.folder = QtWidgets.QLineEdit(solver.OutputDirectory)
-        form.addRow("Run output folder", self.folder)
+        self.manual_plane = any(not getattr(o, "MasterFace", None) for o in self.contacts)
+        if self.contacts:
+            contact_form = self.make_form(advanced)
+            if self.manual_plane:
+                self.normal = QtWidgets.QLineEdit(", ".join(str(x) for x in solver.PlaneNormal))
+                contact_form.addRow("Plane normal", self.normal)
+                self.offset = spin(solver.PlaneOffset.Value)
+                contact_form.addRow("Offset (mm)", self.offset)
+            self.penalty = spin(solver.ContactPenalty, 0.000001)
+            contact_form.addRow("Penalty (N/mm³)", self.penalty)
+        self.contact_button = QtWidgets.QPushButton("Edit MFEM contact…" if self.contacts else "Add MFEM contact…")
+        self.contact_button.clicked.connect(self.edit_contact)
+        advanced.addWidget(self.contact_button)
+        self.exe = self.path_field(advanced, "Solver executable", solver.Executable,
+                                   "Automatic for this device", False)
+        self.folder = self.path_field(advanced, "Working directory", solver.WorkingDirectory or solver.OutputDirectory,
+                                      "Use FEM preferences", True)
+        self.auto_results = QtWidgets.QCheckBox("Open results after solving")
+        self.auto_results.setChecked(solver.OpenResults)
+        settings.addWidget(self.auto_results)
+
         row = QtWidgets.QHBoxLayout()
         layout.addLayout(row)
         self.check = QtWidgets.QPushButton("Check model")
+        self.check.setObjectName("MFEMCheck")
         row.addWidget(self.check)
         self.run = QtWidgets.QPushButton("Solve")
+        self.run.setObjectName("MFEMSolve")
+        self.run.setIcon(self.form.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay))
         self.cancel = QtWidgets.QPushButton("Cancel solve")
-        self.cancel.setEnabled(False)
+        self.cancel.setObjectName("MFEMCancel")
         row.addWidget(self.run)
         row.addWidget(self.cancel)
-        self.auto_results = QtWidgets.QCheckBox("Open results automatically after solving")
-        self.auto_results.setChecked(True)
-        layout.addWidget(self.auto_results)
-        self.result_button = QtWidgets.QPushButton("View last accepted result")
-        self.result_button.clicked.connect(self.open_results)
-        layout.addWidget(self.result_button)
-        self.data_button = QtWidgets.QPushButton("Probe and export result data")
-        self.data_button.clicked.connect(self.open_result_data)
-        layout.addWidget(self.data_button)
-        self.contact_button = contact_button
         self.progress = QtWidgets.QProgressBar()
+        self.progress.hide()
         layout.addWidget(self.progress)
         self.accepted_load_label = QtWidgets.QLabel("Accepted load factor 0")
         self.accepted_load_label.hide()
         layout.addWidget(self.accepted_load_label)
         self.increment_progress = False
         self.log = QtWidgets.QPlainTextEdit()
+        self.log.setObjectName("MFEMMessages")
         self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(5000)
+        self.log.setMaximumBlockCount(200)
+        self.log.setPlaceholderText("Check the model before solving.")
+        self.log.setMaximumHeight(self.log.fontMetrics().lineSpacing() * 7 + 12)
+        self.log.setMinimumHeight(self.log.fontMetrics().lineSpacing() * 4 + 12)
         layout.addWidget(self.log)
+        self.result_button = QtWidgets.QPushButton("View result")
+        self.result_button.setObjectName("MFEMViewResult")
+        self.result_button.clicked.connect(self.open_results)
+        self.data_button = QtWidgets.QPushButton("Inspect data…")
+        self.data_button.setToolTip("Probe nodes and export results or load history to CSV")
+        self.data_button.clicked.connect(self.open_result_data)
+        self.contact_results = QtWidgets.QPushButton("Contact results…")
+        self.contact_results.setObjectName("MFEMContactResults")
+        self.contact_results.clicked.connect(self.open_contact_results)
+        self.files_button = QtWidgets.QToolButton()
+        self.files_button.setIcon(self.form.style().standardIcon(QtWidgets.QStyle.SP_DirOpenIcon))
+        self.files_button.clicked.connect(self.open_files)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.result_button)
+        row.addWidget(self.data_button)
+        row.addWidget(self.files_button)
+        layout.addLayout(row)
+        layout.addWidget(self.contact_results)
         self.check.clicked.connect(self.check_model)
         self.run.clicked.connect(self.start)
         self.cancel.clicked.connect(self.stop)
+        self.mesh.currentIndexChanged.connect(self.update_mesh)
+        self.analysis_mode.currentTextChanged.connect(self.update_nonlinear_controls)
+        self.device.currentTextChanged.connect(self.update_nonlinear_controls)
+        self.update_mesh()
         self.set_running(False)
+
+    @staticmethod
+    def make_form(parent, widget=False):
+        form = QtWidgets.QFormLayout(parent if widget else None)
+        if not widget:
+            parent.addLayout(form)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+        form.setLabelAlignment(QtCore.Qt.AlignLeft)
+        return form
+
+    @staticmethod
+    def detail():
+        label = QtWidgets.QLabel()
+        label.setWordWrap(True)
+        label.setTextFormat(QtCore.Qt.PlainText)
+        label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        return label
+
+    def native_menu(self):
+        button = QtWidgets.QPushButton("Add FEM object…")
+        button.setObjectName("MFEMAddObject")
+        menu = QtWidgets.QMenu(button)
+        for name, title in (
+            ("MeshGmshFromShape", "Mesh with Gmsh"),
+            ("MeshNetgenFromShape", "Mesh with Netgen"),
+            ("MaterialSolid", "Solid material"),
+            ("ConstraintFixed", "Fixed support"),
+            ("ConstraintDisplacement", "Displacement"),
+            ("ConstraintForce", "Force"),
+            ("ConstraintPressure", "Pressure"),
+            ("ConstraintSelfWeight", "Self-weight"),
+            ("ConstraintContact", "Contact"),
+        ):
+            command = "FEM_" + name
+            if Gui.Command.get(command):
+                action = menu.addAction(title + "…")
+                action.setObjectName(command)
+                if name == "ConstraintContact":
+                    action.setToolTip("Select the slave face(s) first and the master face last. "
+                                      "Choose Linear with a positive slope in MPa/mm.")
+                action.triggered.connect(lambda checked=False, key=command: self.add_native(key))
+        button.setMenu(menu)
+        return button
+
+    def isAllowedAlterSelection(self):
+        return True
+
+    def add_native(self, command):
+        """Let FreeCAD create and edit the real FEM object, including its undo transaction."""
+        if self.running or not self.analysis or not self.document_is_current():
+            return
+        selection = Gui.Selection.getSelection()
+        shape = None
+        if command.startswith("FEM_Mesh"):
+            choices = [obj for obj in selection if getattr(getattr(obj, "Shape", None), "Solids", None)]
+            if not choices:
+                choices = [obj for obj in self.document.Objects
+                           if hasattr(obj, "Shape") and hasattr(obj.Shape, "Solids")
+                           and obj.Shape.Solids and obj.ViewObject.Visibility]
+            if len(choices) != 1:
+                self.log.setPlainText("Select one solid or compound in the tree, then choose the mesh command again.")
+                return
+            shape = choices[0]
+        try:
+            self.save(require_mesh=False)
+        except ValueError as error:
+            self.log.setPlainText(str(error))
+            return
+        import FemGui
+        self.close_panel()
+        FemGui.setActiveAnalysis(self.analysis)
+        if shape or self.solver in selection or not command.startswith("FEM_Constraint"):
+            Gui.Selection.clearSelection()
+        if shape:
+            Gui.Selection.addSelection(shape)
+        Gui.updateGui()
+        Gui.runCommand(command)
+
+    def path_field(self, layout, title, value, hint, directory):
+        layout.addWidget(QtWidgets.QLabel(title))
+        row = QtWidgets.QHBoxLayout()
+        field = QtWidgets.QLineEdit(value)
+        field.setPlaceholderText(hint)
+        field.setClearButtonEnabled(True)
+        row.addWidget(field)
+        browse = QtWidgets.QToolButton()
+        browse.setText("…")
+        browse.setToolTip("Choose " + title.lower())
+
+        def choose():
+            dialog = QtWidgets.QFileDialog
+            if directory:
+                selected = dialog.getExistingDirectory(self.form, title, field.text())
+            else:
+                selected, _ = dialog.getOpenFileName(self.form, title, field.text())
+            if selected:
+                field.setText(selected)
+
+        browse.clicked.connect(choose)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        return field
+
+    def open_files(self):
+        path = self.run_folder()
+        if path and path.is_dir():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
+
+    def run_folder(self):
+        if hasattr(self, "directory"):
+            return self.directory
+        if self.document_is_current() and self.solver.LastResult:
+            return Path(self.solver.LastResult).parent
+        return None
+
+    def close_panel(self):
+        guidoc = Gui.getDocument(self.document_name)
+        if guidoc.getInEdit():
+            guidoc.resetEdit()
+        else:
+            Gui.Control.closeDialog()
 
     def edit_contact(self):
         try:
             self.save()
-            Gui.Control.closeDialog()
+            self.close_panel()
             Gui.Control.showDialog(ContactPanel(self.solver, self.contacts[0] if self.contacts else None))
         except Exception as e:
             self.log.appendPlainText(str(e))
@@ -710,35 +923,68 @@ class SolverPanel:
         except (ValueError, RuntimeError) as error:
             self.log.appendPlainText(str(error))
             return
-        Gui.Control.closeDialog()
+        self.close_panel()
         Gui.Control.showDialog(panel)
 
-    def save(self):
+    def open_contact_results(self):
+        from .contact_results import ContactResultsPanel
+        try:
+            panel = ContactResultsPanel.from_solver(self.solver)
+        except (ValueError, RuntimeError) as error:
+            self.log.appendPlainText(str(error))
+            return
+        self.close_panel()
+        Gui.Control.showDialog(panel)
+
+    def save(self, *, require_mesh=True):
         s = self.solver
-        if self.mesh.currentIndex() < 0:
-            analysis = analysis_for(s)
-            owner = object_name(analysis) if analysis else object_name(s)
+        if self.mesh.currentIndex() < 0 and require_mesh:
+            owner = object_name(self.analysis) if self.analysis else object_name(s)
             correction = ("Choose a volume mesh in the solver panel." if self.meshes
-                          else "Add the solver and a volume mesh to the same FEM analysis.")
+                          else "Select a solid and add a Gmsh or Netgen volume mesh to this FEM analysis.")
             raise ValueError(f"{owner}: {correction}")
-        s.Mesh = self.meshes[self.mesh.currentIndex()]
-        s.AnalysisMode = self.analysis_mode.currentText()
+        mode = self.analysis_mode.currentText()
+        try:
+            rtol = float(self.tolerance.text())
+            atol = float(self.absolute.text())
+            if not (0 < rtol < 1 and 0 < atol < math.inf):
+                raise ValueError
+        except ValueError as error:
+            raise ValueError("Set relative tolerance between 0 and 1 and a positive absolute tolerance.") from error
+        if self.manual_plane:
+            try:
+                normal = [float(x.strip()) for x in self.normal.text().split(",")]
+                if len(normal) != 3 or not 0 < math.hypot(*normal) < math.inf:
+                    raise ValueError
+            except ValueError as error:
+                raise ValueError("Plane normal requires three numbers and must be nonzero.") from error
+        if mode == "Nonlinear Tet10" or (self.family == "Tet10" and native_contacts(self.analysis)):
+            self.save_nonlinear_controls()
+        if self.mesh.currentIndex() >= 0:
+            s.Mesh = self.meshes[self.mesh.currentIndex()]
+        s.AnalysisMode = mode
         s.Device = self.device.currentText()
-        s.YoungModulus = f"{self.young.value()} MPa"
-        s.PoissonRatio = self.nu.value()
+        if self.fallback:
+            if self.young.value() != self.original_young:
+                s.YoungModulus = f"{self.young.value()} MPa"
+                self.original_young = self.young.value()
+            if self.nu.value() != self.original_nu:
+                s.PoissonRatio = self.nu.value()
+                self.original_nu = self.nu.value()
         s.LoadSteps = self.steps.value()
         s.MaxNewtonIterations = self.iters.value()
-        s.RelativeTolerance = float(self.tolerance.text())
-        n = [float(x.strip()) for x in self.normal.text().split(",")]
-        if len(n) != 3 or sum(x * x for x in n) == 0:
-            raise ValueError("Plane normal requires three numbers and must be nonzero.")
-        s.PlaneNormal = App.Vector(*n)
-        s.PlaneOffset = self.offset.value()
-        s.ContactPenalty = self.penalty.value()
-        s.Executable = self.exe.text()
-        s.OutputDirectory = self.folder.text()
-        if s.AnalysisMode == "Nonlinear Tet10":
-            self.save_nonlinear_controls()
+        s.RelativeTolerance, s.AbsoluteTolerance = rtol, atol
+        if self.manual_plane:
+            s.PlaneNormal = App.Vector(*normal)
+            s.PlaneOffset = self.offset.value()
+        if self.contacts:
+            s.ContactPenalty = self.penalty.value()
+        s.Executable = self.exe.text().strip()
+        if s.WorkingDirectory or not s.OutputDirectory:
+            s.WorkingDirectory = self.folder.text().strip()
+        else:
+            s.OutputDirectory = self.folder.text().strip()
+        s.OpenResults = self.auto_results.isChecked()
 
     def save_nonlinear_controls(self):
         if not self.max_cutbacks.hasAcceptableInput():
@@ -764,12 +1010,15 @@ class SolverPanel:
     def checked_job(self):
         self.save()
         self.document.recompute()
-        return export_job(self.solver)
+        job, ids = export_job(self.solver)
+        check_restraints(job, ids)
+        return job, ids
 
     def check_model(self):
+        self.log.clear()
         try:
             job, _ = self.checked_job()
-        except ValueError as error:
+        except Exception as error:
             self.log.appendPlainText(f"Model check failed. {error}")
             return
         s = self.solver
@@ -777,35 +1026,37 @@ class SolverPanel:
             f"Model check passed. {object_name(analysis_for(s))} / {object_name(s.Mesh)}. "
             f"{len(job['nodes'])} nodes, {len(job['elements'])} volume elements, {job['device'].upper()}."
         )
-        surfaces = job.get("contact", {}).get("surfaces", [])
+        if (not job["loads"] and not job.get("surface_loads") and not job.get("body_acceleration_mm_per_s2")
+                and not job.get("contact") and not any(dof["value"] for dof in job["dirichlet"])):
+            self.log.appendPlainText("No load or prescribed motion. Expect zero displacement.")
+        surfaces = [row for row in job.get("contact", {}).get("surfaces", []) if "." not in row["id"]]
         if surfaces:
             names = ", ".join(object_name(s.Document.getObject(row["id"])) for row in surfaces)
             self.log.appendPlainText(f"Named contact sets: {names}.")
+        counts = {row["id"]: len(row["faces"]) for row in job.get("contact", {}).get("surfaces", [])}
+        for pair in job.get("contact", {}).get("pairs", []):
+            if "slave" in pair and pair["slave"] in counts:
+                label = s.Document.getObject(pair["id"]).Label
+                kind = "Tri6" if self.family == "Tet10" else "Tri3"
+                self.log.appendPlainText(f"{label} uses {counts[pair['slave']]} slave and "
+                                         f"{counts[pair['master']]} master {kind} facets.")
 
     def start(self):
         if self.running or not self.document_is_current():
             return
         try:
             job, self.ids = self.checked_job()
-            exe = solid_executable(self.device.currentText(), self.solver.Executable)
-            if not exe.is_file():
-                raise ValueError(
-                    "Solver executable missing. Run scripts/build.sh, then choose build-cuda/mfem-solid or build-cpu/mfem-solid."
-                )
-            self.directory = Path(self.solver.OutputDirectory).expanduser() / (
-                "run-" + uuid.uuid4().hex[:12]
-            )
-            self.directory.mkdir(parents=True)
-            (self.directory / "job.json").write_text(json.dumps(job, indent=2))
-            self.output = self.directory / "result.json"
+            self.files = Run(self.solver, job, self.ids)
+            self.files.prepare()
+            self.directory, self.output = self.files.directory, self.files.output
             self.cancelled = False
             self.partial = ""
             self.job = job
-            self.run_mesh = self.solver.Mesh
-            self.run_analysis = analysis_for(self.solver)
             self.log.clear()
-            self.log.appendPlainText("Run files: " + str(self.directory))
+            self.log.appendPlainText(f"Solving on {job['device'].upper()} with {len(self.ids):,} nodes…")
+            self.progress.setRange(0, 100 if "steps" in job["solver"] else 0)
             self.progress.setValue(0)
+            self.progress.show()
             self.accepted_load_label.setText("Accepted load factor 0")
             self.accepted_load_label.hide()
             self.increment_progress = False
@@ -818,7 +1069,7 @@ class SolverPanel:
             self.process.errorOccurred.connect(self.error)
             self.set_running(True)
             self.process.start(
-                str(exe), [str(self.directory / "job.json"), str(self.output)]
+                str(self.files.executable), [str(self.files.input), str(self.output)]
             )
         except Exception as e:
             self.set_running(False)
@@ -826,18 +1077,23 @@ class SolverPanel:
 
     def read(self):
         text = bytes(self.process.readAllStandardOutput()).decode("utf8", "replace")
-        with (self.directory / "solver.log").open("a") as f:
-            f.write(text)
+        if text:
+            try:
+                with self.files.log.open("a", encoding="utf-8") as f:
+                    f.write(text)
+            except OSError as error:
+                if self.form_alive:
+                    self.log.appendPlainText(f"Cannot write the run log. {error}")
         if not self.form_alive:
             return
         self.partial += text
         while "\n" in self.partial:
             line, self.partial = self.partial.split("\n", 1)
-            self.log.appendPlainText(line)
-            try:
-                self.progress_event(json.loads(line))
-            except (ValueError, KeyError, TypeError):
-                pass
+            if line.startswith("{"):
+                try:
+                    self.progress_event(json.loads(line))
+                except (ValueError, KeyError, TypeError):
+                    pass  # Raw output is retained in solver.log.
 
     def progress_event(self, event):
         if not isinstance(event, dict):
@@ -867,23 +1123,59 @@ class SolverPanel:
         return (App.listDocuments().get(self.document_name) is self.document
                 and self.document.getObject(self.solver_name) is self.solver)
 
+    def update_mesh(self):
+        index = self.mesh.currentIndex()
+        mesh = self.meshes[index] if index >= 0 else None
+        self.family, description = mesh_info(mesh)
+        self.mesh_info.setText(description or ("Choose one mesh." if self.meshes else "Add a Gmsh or Netgen volume mesh."))
+        self.mesh.setToolTip(object_name(mesh) if mesh else self.mesh_info.text())
+        self.update_nonlinear_controls()
+
     def update_nonlinear_controls(self):
-        nonlinear = self.analysis_mode.currentText() == "Nonlinear Tet10"
+        contact = bool(native_contacts(self.analysis))
+        automatic = self.family == "Tet10" and contact and self.analysis_mode.currentText() == "Default"
+        nonlinear = automatic or self.analysis_mode.currentText() == "Nonlinear Tet10"
+        finite_strain = nonlinear or self.family == "Tet4"
+        self.newton.setVisible(finite_strain)
+        self.contact_button.setVisible(bool(self.contacts) or self.family == "Tet4")
         self.nonlinear_controls.setVisible(nonlinear)
         self.nonlinear_controls.setEnabled(nonlinear and not self.running)
+        if contact and self.family in ("Tet4", "Tet10") and (self.family == "Tet10" or not nonlinear):
+            text = f"{self.family} · Nonlinear contact" + (" (automatic)" if automatic else "")
+        elif contact and self.family and self.family not in ("Tet4", "Tet10"):
+            text = "FEM Contact needs first- or second-order tetrahedra."
+        elif nonlinear and (self.family != "Tet10" or self.device.currentText() != "cpu"):
+            text = "Choose CPU and second-order tetrahedra for nonlinear Tet10."
+        elif self.family:
+            model = "Nonlinear elasticity" if finite_strain else "Linear elasticity"
+            text = f"{self.family} · {model}"
+        else:
+            text = ""
+        self.mode_info.setText(text)
+        self.mode_info.setVisible(bool(text))
+        self.material_info.setText(material_info(self.analysis, self.fallback, finite_strain))
 
     def set_running(self, running):
         self.running = running
         if self.form_alive:
-            self.analysis_mode.setEnabled(not running)
-            self.update_nonlinear_controls()
+            self.settings.setEnabled(not running)
+            if not running and self.progress.maximum() == 0:
+                self.progress.hide()
             self.run.setEnabled(not running)
+            self.run.setVisible(not running)
             self.check.setEnabled(not running)
-            self.contact_button.setEnabled(not running)
             self.cancel.setEnabled(running)
-            available = not running and self.document_is_current() and latest_result(self.solver) is not None
-            self.result_button.setEnabled(available)
-            self.data_button.setEnabled(available)
+            self.cancel.setVisible(running)
+            result = latest_result(self.solver) if self.document_is_current() else None
+            available = result is not None
+            self.contact_results.setVisible(available and '"contact_interfaces"' in getattr(result, "SolverDiagnostics", ""))
+            self.contact_results.setEnabled(not running)
+            for button in (self.result_button, self.data_button):
+                button.setEnabled(available and not running)
+                button.setVisible(available)
+            folder = self.run_folder()
+            self.files_button.setVisible(bool(folder and folder.is_dir()))
+            self.files_button.setToolTip(f"Open run directory\n{folder}" if folder else "")
 
     def form_destroyed(self, *_):
         self.form_alive = False
@@ -912,45 +1204,17 @@ class SolverPanel:
                 return
             if not self.document_is_current():
                 raise ValueError("The document was closed or its solver removed.")
-            if not self.output.exists():
-                raise ValueError(
-                    f"Solver exited {code}. Inspect solver.log for compiler/runtime/device errors."
-                )
-            result = json.loads(self.output.read_text())
-            if not isinstance(result, dict):
-                raise ValueError("Expected a JSON result object.")
-            if code != 0:
-                raise ValueError(result.get("error", f"Solver exited {code}"))
             if args and args[0] != QtCore.QProcess.NormalExit:
-                raise ValueError("Solver exited abnormally. Inspect solver.log.")
-            if (result.get("schema_version") != self.job["schema_version"]
-                    or result.get("device") != self.job["device"]
-                    or result.get("nodes") != len(self.job["nodes"])
-                    or result.get("elements") != len(self.job["elements"])):
-                raise ValueError("Solver output does not match the requested schema, backend or mesh size.")
-            self.document.recompute()
-            current, ids = export_job(self.solver)
-            if (self.solver.Mesh is not self.run_mesh
-                    or analysis_for(self.solver) is not self.run_analysis
-                    or ids != self.ids or current != self.job):
-                raise ValueError("The model or solver settings changed during the solve. Run again.")
-            self.document.openTransaction("Import MFEM result")
-            try:
-                accepted = import_result(self.solver, result, self.ids)
-                if "LastResultObject" not in self.solver.PropertiesList:
-                    prop(self.solver, "Link", "LastResultObject", None, "Results")
-                self.solver.LastResultObject = accepted
-                self.solver.LastResult = str(self.output)
-            except Exception:
-                self.document.abortTransaction()
-                raise
-            self.document.commitTransaction()
-            self.result_object = accepted
+                raise ValueError(f"Solver exited abnormally. Check {self.files.log}.")
+            result = self.files.read_result(code)
+            self.result_object = self.files.accept(result, export_job)
             imported = True
+            self.progress.setRange(0, 100)
             self.progress.setValue(100)
             fields = ("Displacement and averaged Cauchy stress"
                       if result.get("nodal_cauchy_stress_MPa") else "Displacement")
-            self.log.appendPlainText(f"Converged. {fields} imported.")
+            peak = max(self.result_object.DisplacementLengths, default=0)
+            self.log.appendPlainText(f"Converged. {fields} imported.\nMaximum displacement {peak:.5g} mm.")
         except Exception as e:
             if self.form_alive:
                 self.log.appendPlainText("Result not imported: " + str(e))
@@ -976,18 +1240,18 @@ class SolverPanel:
         if self.running:
             return False
         try:
-            self.save()
+            self.save(require_mesh=False)
         except Exception as e:
             self.log.appendPlainText(str(e))
             return False
-        Gui.Control.closeDialog()
+        self.close_panel()
         return True
 
     def reject(self):
         if self.running:
             self.stop()
             return False
-        Gui.Control.closeDialog()
+        self.close_panel()
         return True
 
 

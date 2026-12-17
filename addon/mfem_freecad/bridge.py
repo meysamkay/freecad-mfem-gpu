@@ -4,15 +4,33 @@
 import itertools
 import json
 import math
-from pathlib import Path
 
 from . import hybrid_mesh, tet10_controls
-from .contact import contact_plane, face_shape, object_name
-from .material_calibration import calibration_text, export_calibration
+from .contact import contact_plane, object_name
+from .native_loads import Loads, boundary_nodes, selections
 
 
 def analysis_for(solver):
     return next((o for o in solver.InList if o.isDerivedFrom("Fem::FemAnalysis")), None)
+
+
+def input_meshes(analysis):
+    """Skip suppressed meshes and output meshes, including other solvers' results."""
+    if analysis is None:
+        return []
+    outputs = {obj.Mesh for obj in analysis.Group
+               if obj.isDerivedFrom("Fem::FemResultObject") and hasattr(obj, "Mesh")}
+    return [obj for obj in analysis.Group
+            if hasattr(obj, "FemMesh") and not getattr(obj, "Suppressed", False)
+            and getattr(getattr(obj, "Proxy", None), "Type", "") != "Fem::MeshResult"
+            and obj not in outputs]
+
+
+def solid_materials(analysis):
+    return [obj for obj in analysis.Group
+            if hasattr(obj, "Material") and isinstance(obj.Material, dict)
+            and getattr(obj, "Category", "Solid") == "Solid"
+            and not getattr(obj, "Suppressed", False)] if analysis else []
 
 
 def mesh_data(mesh, *, nodes_per_element=4):
@@ -66,30 +84,6 @@ def surface_weights(nodes, elements, selected):
     return weights
 
 
-def boundary_nodes(obj, fm, mapping, *, separate=False):
-    sets = [set(getattr(obj, "NodeIDs", []))]
-    for ref in getattr(obj, "References", []):
-        geo, names = ref
-        if isinstance(names, str):
-            names = [names]
-        for name in names:
-            group = set(fm.getNodesByFace(face_shape(geo, name, obj)))
-            if not group:
-                raise ValueError(
-                    f"{object_name(obj)}: {object_name(geo)}.{name} has no mesh nodes. "
-                    "Select a meshed face or remesh."
-                )
-            sets.append(group)
-    ids = set().union(*sets)
-    if not ids:
-        raise ValueError(f"{obj.Label}: no mesh nodes found on the selected faces.")
-    if not ids <= mapping.keys():
-        raise ValueError(f"{obj.Label}: node IDs do not belong to this mesh.")
-    if separate:
-        return [{mapping[n] for n in group} for group in sets if group]
-    return {mapping[n] for n in ids}
-
-
 def volume_geometry(mesh):
     fm = mesh.FemMesh
     sizes = {len(fm.getElementNodes(e)) for e in fm.Volumes}
@@ -102,8 +96,7 @@ def volume_geometry(mesh):
     if sizes & hybrid_mesh.TYPES.keys():
         ids, nodes, elements = hybrid_mesh.export_geometry(fm)
         return "hybrid", ids, nodes, elements, []
-    proxy_type = getattr(getattr(mesh, "Proxy", None), "Type", None)
-    if proxy_type in ("Fem::FemMeshGmsh", "Fem::FemMeshNetgen") and 10 in sizes:
+    if 10 in sizes:
         from .gmsh_tet10 import export_geometry
 
         ids, nodes, raw = mesh_data(mesh, nodes_per_element=10)
@@ -117,10 +110,7 @@ def export_job(solver):
     analysis = analysis_for(solver)
     if analysis is None:
         raise ValueError(f"{object_name(solver)}: add this solver to a FEM analysis.")
-    meshes = [
-        o for o in analysis.Group
-        if hasattr(o, "FemMesh") and not o.Name.startswith("MFEMResultMesh")
-    ]
+    meshes = input_meshes(analysis)
     mesh = solver.Mesh
     if mesh is None:
         if len(meshes) != 1:
@@ -143,8 +133,13 @@ def export_job(solver):
     quadratic = family == "tet10"
     hybrid = family == "hybrid"
     v2 = family != "tet4"
-    nonlinear = getattr(solver, "AnalysisMode", "Default") == "Nonlinear Tet10"
-    if nonlinear and (not quadratic or str(solver.Device) != "cpu"):
+    # Keep geometry helpers importable for headless utilities without FreeCAD.
+    from .general_contact import definitions, export_pairs, native_contacts
+
+    contacts = native_contacts(analysis)
+    nonlinear = (getattr(solver, "AnalysisMode", "Default") == "Nonlinear Tet10"
+                 or (quadratic and bool(contacts)))
+    if nonlinear and (not quadratic or (str(solver.Device) != "cpu" and not contacts)):
         raise ValueError(
             f"{object_name(solver)} with {object_name(mesh)}: nonlinear Tet10 requires a Tet10 "
             "mesh and the CPU backend. Select CPU and a Tet10 mesh, or use Default analysis."
@@ -159,6 +154,13 @@ def export_job(solver):
         relative_tolerance=solver.RelativeTolerance,
         absolute_tolerance=solver.AbsoluteTolerance,
     )
+    if not (0 < solver.RelativeTolerance < 1 and math.isfinite(solver.AbsoluteTolerance)
+            and solver.AbsoluteTolerance > 0):
+        raise ValueError("Set relative tolerance between 0 and 1 and a positive absolute tolerance.")
+    if (nonlinear or not v2) and (solver.LoadSteps < 1 or solver.MaxNewtonIterations < 1):
+        raise ValueError("Choose at least one load step and one Newton iteration.")
+    if nonlinear and solver.MaxCutbacks < 0:
+        raise ValueError("Maximum cutbacks cannot be negative.")
     if not v2:
         settings = dict(steps=solver.LoadSteps, max_newton=solver.MaxNewtonIterations, **settings)
     job = dict(
@@ -202,52 +204,71 @@ def export_job(solver):
     contact = set()
     planes = []
     deformable = []
-    materials = [
-        o
-        for o in analysis.Group
-        if hasattr(o, "Material") and (calibration_text(o) or
-                                      "YoungModulus" in o.Material or "YoungsModulus" in o.Material)
-    ]
+    for obj in analysis.Group:
+        if getattr(obj, "Suppressed", False):
+            continue
+        if getattr(getattr(obj, "Proxy", None), "Type", "") in (
+                "Fem::MaterialMechanicalNonlinear", "Fem::MaterialReinforced"):
+            raise ValueError(f"{object_name(obj)}: MFEM cannot use this material law. "
+                             "Use an elastic solid material or suppress the unsupported law.")
+    materials = solid_materials(analysis)
+    if not materials and not getattr(solver, "UseFallbackMaterial", True):
+        raise ValueError(f"{object_name(analysis)}: add a Solid Material using Model → Materials "
+                         "and set Young's modulus and Poisson's ratio.")
+    loads = Loads(job)
     if v2:
-        tet10_controls.export_materials(job, fm, ids, [
-            o for o in materials
-            if not getattr(o, "Suppressed", False) and getattr(o, "Category", "Solid") == "Solid"
-        ], "Tet10" if quadratic else "linear hex/hybrid", nonlinear=nonlinear)
+        tet10_controls.export_materials(job, fm, ids, materials,
+                                        "Tet10" if quadratic else "linear hex/hybrid", nonlinear=nonlinear)
     elif len(materials) > 1:
         raise ValueError(
             "Multiple materials are not supported; use one homogeneous material."
         )
     elif materials:
-        fitted = export_calibration(materials[0], nonlinear=True)
-        job["material"] = ({key: fitted[key] for key in ("young_modulus", "poisson_ratio")}
-                           if fitted else tet10_controls.elastic_properties(materials[0]))
+        job["material"] = tet10_controls.homogeneous_material(fm, ids, materials[0])
+    if "material" in job and job["material"].get("model") != "orthotropic":
+        properties = job["material"]
+        limit = .5 if v2 else .49
+        if not (0 < properties["young_modulus"] < math.inf and -1 < properties["poisson_ratio"] < limit):
+            name = object_name(materials[0] if materials else solver)
+            raise ValueError(f"{name}: set a positive Young's modulus and a Poisson ratio "
+                             f"greater than −1 and below {limit:g}.")
     for o in analysis.Group:
-        if getattr(o, 'Suppressed', False):
+        if getattr(o, "Suppressed", False):
+            continue
+        if o.isDerivedFrom("Fem::ConstraintContact"):
             continue
         native_pressure = o.isDerivedFrom("Fem::ConstraintPressure")
         native_self_weight = getattr(getattr(o, "Proxy", None), "Type", None) == "Fem::ConstraintSelfWeight"
-        if nonlinear and (native_pressure or native_self_weight):
-            raise ValueError(f"{o.Label}: nonlinear Tet10 does not support pressure or self-weight.")
-        if hybrid and (native_pressure or native_self_weight):
-            raise ValueError(f"{o.Label}: linear hex/hybrid jobs do not support pressure or self-weight.")
-        if quadratic and native_pressure:
+        if native_pressure:
             if o.EnableAmplitude:
                 raise ValueError(f"{o.Label}: custom load amplitudes are not supported.")
-            tet10_controls.export_pressure(job, fm, ids, o)
+            if quadratic and getattr(mesh, "Shape", None) and fm.FaceCount:
+                tet10_controls.export_pressure(job, fm, ids, o)
+            else:
+                groups = selections(o, fm, mapping)
+                try:
+                    loads.pressure(groups, o.Pressure.getValueAs("MPa").Value * (-1 if o.Reversed else 1))
+                except ValueError as error:
+                    raise ValueError(f"{object_name(o)}: {error}") from error
             continue
-        if quadratic and native_self_weight:
+        if native_self_weight:
             tet10_controls.export_self_weight(job, o)
             continue
         kind = getattr(o, "Kind", None)
         native_disp = o.isDerivedFrom('Fem::ConstraintDisplacement')
         native_force = o.isDerivedFrom('Fem::ConstraintForce')
         if (native_disp or native_force) and getattr(o, 'EnableAmplitude', False):
-            raise ValueError('Custom load amplitudes are not supported.')
+            raise ValueError(f"{object_name(o)}: custom load amplitudes are not supported.")
         if native_disp:
             if getattr(o, 'useFlowSurfaceForce', False):
-                raise ValueError('Flow surface force coupling is not supported.')
+                raise ValueError(f"{object_name(o)}: flow surface force coupling is not supported.")
             if any(getattr(o, 'has'+axis+'Formula', False) for axis in 'XYZ'):
-                raise ValueError('Spatial displacement formulas are not supported.')
+                raise ValueError(f"{object_name(o)}: spatial displacement formulas are not supported.")
+            if any(not getattr(o, "rot" + axis + "Free", True) for axis in "xyz"):
+                raise ValueError(f"{object_name(o)}: solid elements have no rotational degrees of freedom. "
+                                 "Leave the rotations free.")
+            if all(getattr(o, axis + "Free") for axis in "xyz"):
+                raise ValueError(f"{object_name(o)}: constrain at least one displacement direction.")
             kind = 'NativeDisplacement'
         if native_force:
             kind = 'NativeForce'
@@ -255,11 +276,12 @@ def export_job(solver):
         if not kind and not native_fixed:
             if o.TypeId.startswith("Fem::Constraint"):
                 raise ValueError(
-                    f"{o.Label}: unsupported native constraint. Use MFEM Displacement/Load/Contact commands."
+                    f"{object_name(o)}: MFEM does not support this constraint. Suppress it or "
+                    "use a fixed support, displacement, force, pressure or self-weight."
                 )
             continue
-        selected = boundary_nodes(o, fm, mapping, separate=hybrid and kind in ("Load", "NativeForce"))
         if native_fixed or kind in ("Displacement", "NativeDisplacement"):
+            selected = boundary_nodes(o, fm, mapping)
             for n in selected:
                 for c, axis in enumerate("XYZ"):
                     locked = native_fixed or (
@@ -283,28 +305,22 @@ def export_job(solver):
                                     "Remove a restraint or prescribe the same displacement."
                                 )
                         constraints[key] = (value, o)
-        elif kind in ('Load', 'NativeForce'):
-            if quadratic:
-                raise ValueError(f"{object_name(o)}: Tet10 face loads are not supported by the exporter yet.")
+        elif kind in ("Load", "NativeForce"):
             if native_force:
+                # FreeCAD resolves the selected direction and Reversed on recompute.
                 direction = o.DirectionVector
-                if direction.Length == 0:
-                    raise ValueError('Force direction must be nonzero.')
-                force = direction * (o.Force.getValueAs('N').Value / direction.Length)
+                if not math.isfinite(direction.Length) or direction.Length == 0:
+                    raise ValueError(f"{object_name(o)}: choose a nonzero force direction.")
+                force = direction * (o.Force.getValueAs("N").Value / direction.Length)
             else:
                 force = o.Force
+            groups = selections(o, fm, mapping)
             try:
-                weights = (hybrid_mesh.surface_weights if hybrid else surface_weights)(nodes, elements, selected)
+                loads.force(groups, force)
             except ValueError as error:
                 raise ValueError(f"{object_name(o)}: {error}") from error
-            total = sum(weights.values())
-            for n, w in weights.items():
-                for c in range(3):
-                    if force[c]:
-                        job["loads"].append(
-                            dict(node=n, component=c, value=force[c] * w / total)
-                        )
         elif kind == "Contact":
+            selected = boundary_nodes(o, fm, mapping)
             if quadratic:
                 correction = ("Nonlinear Tet10 contact requires named surface sets and an explicit pair."
                               if nonlinear else "Tet10 linear elasticity does not support contact.")
@@ -343,8 +359,12 @@ def export_job(solver):
             raise ValueError(f"Unsupported boundary type: {kind}")
     if "body_acceleration_mm_per_s2" in job:
         materials = job["region_materials"] if "region_materials" in job else [job["material"]]
-        if any("density_kg_per_m3" not in material for material in materials):
-            raise ValueError("Tet10 self-weight requires a native material density for every volume.")
+        if any(material.get("density_kg_per_m3", 0) <= 0 for material in materials):
+            raise ValueError("Self-weight requires a native material density above zero for every volume.")
+        if not quadratic:
+            loads.gravity(job.pop("body_acceleration_mm_per_s2"), materials)
+    if not v2:
+        job["material"] = {key: job["material"][key] for key in ("young_modulus", "poisson_ratio")}
     job["dirichlet"] = [
         dict(node=n, component=c, value=v) for (n, c), (v, _) in sorted(constraints.items())
     ]
@@ -364,13 +384,11 @@ def export_job(solver):
             penalty=solver.ContactPenalty,
             nodes=[dict(node=n, area=w) for n, w in weights.items()],
         )
-    from .general_contact import definitions, export_pairs
-
-    pairs = definitions(analysis, "Pair")
+    pairs = definitions(analysis, "Pair") + contacts
     if pairs:
         if "contact" in job:
             raise ValueError("Use general surface pairs or legacy contact in this analysis.")
-        if not nonlinear and (family != "tet4" or str(solver.Device) != "cpu"):
+        if not nonlinear and (family != "tet4" or (str(solver.Device) != "cpu" and not contacts)):
             names = ", ".join(map(object_name, pairs))
             raise ValueError(
                 f"{names} with {object_name(mesh)}: general surface-pair solving requires CPU "
@@ -404,16 +422,18 @@ def import_result(solver, result, node_ids):
             raise ValueError("Result node IDs or element types do not match the source mesh.")
         if result.get("element_connectivity") != [element["nodes"] for element in elements]:
             raise ValueError("Result connectivity does not match the source mesh.")
-        nonlinear = (family == "tet10" and getattr(solver, "AnalysisMode", "Default") == "Nonlinear Tet10"
-                     and result.get("analysis") == "nonlinear_neo_hookean")
+        nonlinear = family == "tet10" and result.get("analysis") == "nonlinear_neo_hookean"
         if (family == "tet10" and not nonlinear or stress is not None) and (not stress or len(stress) != len(ids) or any(
             not isinstance(row, list) or len(row) != 6
             or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in row)
             for row in stress
         )):
             raise ValueError("Invalid nodal stress result.")
-    elif stress and len(stress) != len(node_ids):
-        raise ValueError("Invalid stress result length.")
+    elif stress is not None and (not isinstance(stress, list) or len(stress) != len(node_ids)
+                                 or any(not isinstance(row, list) or len(row) != 6
+                                        or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in row)
+                                        for row in stress)):
+        raise ValueError("Invalid nodal stress result.")
     doc = solver.Document
     analysis = analysis_for(solver)
     mesh = ObjectsFem.makeMeshResult(doc, "MFEMResultMesh")
@@ -461,14 +481,15 @@ def import_result(solver, result, node_ids):
 
     fill_femresult_stats(res)
     res.Label = "MFEM result (averaged Cauchy stress)" if stress else "MFEM result (displacement)"
-    analysis.addObject(mesh)
+    # The mechanical result owns its display mesh. Grouping that mesh in the
+    # analysis makes it a second input for other FEM tools on the next solve.
     analysis.addObject(res)
     doc.recompute()
     if App.GuiUp:
         # Old contours and undeformed CAD can cover a newly imported result.
-        for old in doc.Objects:
-            if old != mesh and hasattr(old, "FemMesh"):
-                old.ViewObject.Visibility = False
+        for old in analysis.Group:
+            if old != res and old.isDerivedFrom("Fem::FemResultObject") and getattr(old, "Mesh", None):
+                old.Mesh.ViewObject.Visibility = False
         geometry = getattr(solver.Mesh, "Shape", None)
         if hasattr(geometry, "ViewObject"):
             geometry.ViewObject.Visibility = False

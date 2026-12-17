@@ -23,6 +23,7 @@ struct Tri6QuadraturePoint {
 struct Tri6Projection {
   Tri6Sample surface;
   double gap_mm, distance_mm;
+  int shared_edge = -1; // opposite corner for a constrained edge minimum
 };
 
 namespace detail {

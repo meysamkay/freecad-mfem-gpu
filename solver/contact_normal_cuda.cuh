@@ -16,12 +16,14 @@ struct NormalContactBatch {
   const ContactRulePoint *rule;
   Index rule_count;
   double penalty;
+  bool use_selected_facet = false; // one-sided tangent at shared edges
 };
 constexpr Index inactive_master = ~Index{0};
 struct ActiveContact {
   Index master = inactive_master; // Row local to the master surface.
   SurfaceCoordinates uv{};
   double gap = 0;
+  int edge = -1;
 };
 
 namespace normal_detail {
@@ -124,13 +126,13 @@ __host__ __device__ inline bool evaluate(const NormalContactBatch &b, const Face
   const double js = length(sa), jm = length(ma);
   if (!(js > 0 && jm > 0))
     return false;
-  const Point n = ma / jm;
   const double gap = active.gap, scale = b.penalty * b.rule[q].weight * js;
+  const Point n = active.edge >= 0 ? (s.point - m.point) / gap : ma / jm;
   Point force = (scale * gap) * n;
   Point shape_force{};
   double u = 0, v = 0;
   if (direction) {
-    if (fmin(active.uv.u, fmin(active.uv.v, 1 - active.uv.u - active.uv.v)) <= 64 * DBL_EPSILON)
+    if (!b.use_selected_facet && fmin(active.uv.u, fmin(active.uv.v, 1 - active.uv.u - active.uv.v)) <= 64 * DBL_EPSILON)
       return false;
     const auto relative = interpolate(direction, sf, s.shape) - interpolate(direction, mf, m.shape);
     const auto mu = interpolate(direction, mf, m.du), mv = interpolate(direction, mf, m.dv);
@@ -146,8 +148,16 @@ __host__ __device__ inline bool evaluate(const NormalContactBatch &b, const Face
     const double ru = dot(m.u, relative) + gap * dot(n, mu), rv = dot(m.v, relative) + gap * dot(n, mv);
     u = (c * ru - h * rv) / det;
     v = (a * rv - h * ru) / det;
+    if (active.edge >= 0) {
+      const double x = active.edge == 1 ? 0 : 1, y = active.edge == 2 ? 0 : -1;
+      const double dt = (x * ru + y * rv) / (x * x * a + 2 * x * y * h + y * y * c);
+      u = x * dt;
+      v = y * dt;
+    }
     const Point dma = cross(mu + u * uu + v * uv, m.v) + cross(m.u, mv + u * uv + v * vv);
-    const Point dn = (dma - dot(n, dma) * n) / jm;
+    const Point dn = active.edge >= 0
+        ? (relative - u * m.u - v * m.v - dot(n, relative) * n) / gap
+        : (dma - dot(n, dma) * n) / jm;
     const Point dsa = cross(interpolate(direction, sf, s.du), s.v) +
                       cross(s.u, interpolate(direction, sf, s.dv));
     shape_force = force;

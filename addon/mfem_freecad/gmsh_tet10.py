@@ -19,11 +19,18 @@ def face_edges(triangle):
             for i in range(3)}
 
 
+def matches_normal(face, a, b, c, opposite=None):
+    """Resolve FreeCAD's geometric face lookup at unmerged touching solids."""
+    normal = (b - a).cross(c - a)
+    if opposite is not None and normal.dot(opposite - a) > 0:
+        normal = -normal
+    u, v = face.Surface.parameter((a + b + c) / 3)
+    return normal.dot(face.normalAt(u, v)) > 0
+
+
 def export_geometry(mesh, ids, elements):
     """Return typed connectivity and exterior Tri6 tags named by CAD FaceN indices."""
-    part = mesh.Shape
-    if part is None or part.Shape.isNull():
-        raise ValueError("The Tet10 mesh must link to its CAD shape.")
+    part = getattr(mesh, "Shape", None)
     fm = mesh.FemMesh
     coordinates = fm.Nodes
     rows = {node: row for row, node in enumerate(ids)}
@@ -43,9 +50,22 @@ def export_geometry(mesh, ids, elements):
             corners = frozenset(triangle[:3])
             owners[corners] = None if corners in owners else triangle
 
+    # Imported FemMesh objects can have only volume connectivity. Derive
+    # their true exterior from the solid owners instead of requiring a mesher.
+    if not part or not fm.FaceCount:
+        for triangle in owners.values():
+            if triangle is not None:
+                boundary_faces.append(dict(type="tri6", nodes=[rows[node] for node in triangle],
+                                           tag=len(boundary_faces) + 1))
+        return tetrahedra, boundary_faces
+    if part.Shape.isNull():
+        raise ValueError("The linked CAD shape is empty. Repair it and remesh.")
+    from femmesh.meshtools import sub_shape_at_global_placement
+
     exterior = {corners for corners, triangle in owners.items() if triangle is not None}
-    tagged = set()
-    for tag, face in enumerate(part.Shape.Faces, 1):
+    candidates = {}
+    for tag in range(1, len(part.Shape.Faces) + 1):
+        face = sub_shape_at_global_placement(part, f"Face{tag}")
         for element_id in sorted(fm.getFacesByFace(face)):
             source = fm.getElementNodes(element_id)
             if len(source) != 6:
@@ -58,10 +78,16 @@ def export_geometry(mesh, ids, elements):
                 continue  # CAD interfaces shared by two volumes are not exterior boundary faces.
             if face_edges(source) != face_edges(outward):
                 raise ValueError(f"CAD Face{tag} has Tri6 midside IDs that differ from its Tet10 owner.")
-            if corners in tagged:
-                raise ValueError(f"CAD Face{tag} has a Tri6 already assigned to another CAD face.")
-            tagged.add(corners)
-            boundary_faces.append(dict(type="tri6", nodes=[rows[node] for node in outward], tag=tag))
-    if tagged != exterior:
+            candidates.setdefault(corners, []).append((tag, face))
+    if candidates.keys() != exterior:
         raise ValueError("Some exterior Tri6 elements have no CAD face association.")
+    for corners, choices in candidates.items():
+        outward = owners[corners]
+        if len(choices) > 1:
+            # getFacesByFace returns elements from both bodies at a zero gap.
+            vertices = [coordinates[node] for node in outward[:3]]
+            choices = [(tag, face) for tag, face in choices if matches_normal(face, *vertices)]
+            if len(choices) != 1:
+                raise ValueError("An exterior Tri6 has ambiguous CAD face ownership. Check for overlapping solids.")
+        boundary_faces.append(dict(type="tri6", nodes=[rows[node] for node in outward], tag=choices[0][0]))
     return tetrahedra, boundary_faces

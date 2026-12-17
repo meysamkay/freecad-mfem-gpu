@@ -51,6 +51,9 @@ def check(output):
         quadratic.FemMesh = tet10
         analysis.addObject(quadratic)
 
+        fixed = ObjectsFem.makeConstraintFixed(doc)
+        fixed.References = [(solid, ["Face1"])]
+        analysis.addObject(fixed)
         solver = make_solver(doc, analysis, quadratic)
         solver.OutputDirectory = str(output / "runs")
         panel = SolverPanel(solver)

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: MIT
 """Geometry-derived rigid contact planes; shared by the editor and exporter."""
-import FreeCAD as App
-import Part
 
 
 def object_name(obj):
@@ -9,6 +7,9 @@ def object_name(obj):
 
 
 def face_shape(obj, name, selection=None):
+    import Part
+    from femmesh.meshtools import sub_shape_at_global_placement
+
     source = object_name(obj) if obj is not None else "deleted CAD object"
     reference = f"{source}.{name}"
     if selection is not None:
@@ -16,8 +17,8 @@ def face_shape(obj, name, selection=None):
     if not name.rsplit(".", 1)[-1].startswith("Face"):
         raise ValueError(f"{reference}: select a CAD face, not an edge or a whole object.")
     try:
-        face = obj.getSubObject(name) if obj is not None and obj.Document is not None else None
-    except (ValueError, RuntimeError) as error:
+        face = sub_shape_at_global_placement(obj, name) if obj is not None and obj.Document is not None else None
+    except (AttributeError, ValueError, RuntimeError) as error:
         raise ValueError(f"{reference}: the selected face no longer exists. Select it again.") from error
     if not isinstance(face, Part.Shape) or face.isNull() or face.ShapeType != "Face":
         raise ValueError(f"{reference}: the selected face no longer exists. Select it again.")
@@ -26,6 +27,9 @@ def face_shape(obj, name, selection=None):
 
 def contact_plane(references, master, *, selection=None):
     """Return normal, offset and initial vertex gap in document coordinates."""
+    import FreeCAD as App
+    import Part
+
     if not references:
         raise ValueError("Select at least one face on the deformable body.")
     if not master or not master[0] or len(master[1]) != 1:

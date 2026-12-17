@@ -639,9 +639,6 @@ inline Job read(json input) {
   if (nonlinear_neo_hookean(job)) {
     if (job.element_type != ElementType::tet10)
       throw std::runtime_error("nonlinear_neo_hookean requires schema_version 2 Tet10 elements");
-    for (const char *field : {"surface_loads", "body_acceleration_mm_per_s2"})
-      if (job.input.contains(field))
-        throw std::runtime_error(std::string("nonlinear_neo_hookean does not support ") + field);
     if (const auto entry = job.input.find("contact"); entry != job.input.end())
       if (!entry->is_object() || entry->value("type", json()) != "surface_pairs" ||
           entry->contains("automatic_pairing"))
@@ -650,16 +647,19 @@ inline Job read(json input) {
   job.surface_contact = read_surface_contact(job);
   if (nonlinear_neo_hookean(job) && job.surface_contact) {
     const auto &contact = *job.surface_contact;
-    if (contact.pairs.size() != 1 || contact.pairs[0].self_contact ||
-        contact.surfaces[contact.pairs[0].slave].facets.size() != 1 ||
-        contact.surfaces[contact.pairs[0].master].facets.size() != 1)
-      throw std::runtime_error("nonlinear_neo_hookean contact requires one explicit pair of single Tri6 faces");
-    const auto &pair = contact.pairs[0];
-    const auto &slave = contact.surfaces[pair.slave].facets[0].nodes;
-    const auto &master = contact.surfaces[pair.master].facets[0].nodes;
-    for (const auto node : slave)
-      if (std::find(master.begin(), master.end(), node) != master.end())
-        throw std::runtime_error("nonlinear_neo_hookean contact faces must have disjoint nodes");
+    if (contact.pairs.empty())
+      throw std::runtime_error("nonlinear_neo_hookean contact requires an explicit surface pair");
+    for (const auto &pair : contact.pairs) {
+      if (pair.self_contact)
+        throw std::runtime_error("nonlinear_neo_hookean contact requires distinct slave and master surfaces");
+      std::set<std::size_t> slave;
+      for (const auto &face : contact.surfaces[pair.slave].facets)
+        slave.insert(face.nodes.begin(), face.nodes.end());
+      for (const auto &face : contact.surfaces[pair.master].facets)
+        for (const auto node : face.nodes)
+          if (slave.count(node))
+            throw std::runtime_error("nonlinear_neo_hookean contact faces must have disjoint nodes in " + pair.id);
+    }
   }
   return job;
 }

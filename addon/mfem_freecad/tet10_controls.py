@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Translate native FEM loads and solid material assignments to Tet10 jobs."""
+"""Translate native FEM loads and solid material assignments to MFEM jobs."""
 
 import math
 
+from .contact import object_name
 from .material_calibration import export_calibration
+from .native_loads import referenced_shapes
 
 
 def elastic_properties(obj):
@@ -11,32 +13,44 @@ def elastic_properties(obj):
 
     material = obj.Material
     young = material.get("YoungsModulus", material.get("YoungModulus"))
-    return dict(
-        young_modulus=App.Units.Quantity(young).getValueAs("MPa").Value,
-        poisson_ratio=float(material["PoissonRatio"]),
-    )
+    try:
+        modulus = App.Units.Quantity(young).getValueAs("MPa").Value if young else 0
+        poisson = float(material["PoissonRatio"])
+        if not (math.isfinite(modulus) and modulus > 0 and -1 < poisson < .5):
+            raise ValueError
+    except (TypeError, ValueError, KeyError, RuntimeError, OverflowError) as error:
+        raise ValueError(f"{object_name(obj)}: set a positive Young's modulus with units "
+                         "and a Poisson ratio between −1 and 0.5 in the solid material.") from error
+    return dict(young_modulus=modulus, poisson_ratio=poisson)
 
 
 def material_fields(obj, *, nonlinear=False):
     import FreeCAD as App
 
     fields = export_calibration(obj, nonlinear=nonlinear) or elastic_properties(obj)
-    if "density_kg_per_m3" not in fields and "Density" in obj.Material:
-        fields["density_kg_per_m3"] = App.Units.Quantity(obj.Material["Density"]).getValueAs("kg/m^3").Value
+    if "density_kg_per_m3" not in fields and obj.Material.get("Density"):
+        try:
+            density = App.Units.Quantity(obj.Material["Density"]).getValueAs("kg/m^3").Value
+            if not math.isfinite(density) or density < 0:
+                raise ValueError
+            fields["density_kg_per_m3"] = density
+        except (TypeError, ValueError, RuntimeError, OverflowError) as error:
+            raise ValueError(f"{object_name(obj)}: enter a valid density, for example 7850 kg/m³.") from error
     return fields
 
 
-def referenced_shapes(obj):
-    from femmesh.meshtools import sub_shape_at_global_placement
-
-    for geo, names in obj.References:
-        if isinstance(names, str):
-            names = [names]
-        for name in names or [""]:
-            shape = sub_shape_at_global_placement(geo, name)
-            if shape.isNull():
-                raise ValueError(f"{obj.Label}: empty geometry reference.")
-            yield shape
+def homogeneous_material(fm, ids, obj):
+    if obj.References:
+        covered = set()
+        for shape in referenced_shapes(obj):
+            if not shape.Solids:
+                raise ValueError(f"{object_name(obj)}: assign the material to complete CAD solids.")
+            for solid in shape.Solids:
+                covered.update(fm.getNodesBySolid(solid))
+        if not covered.issuperset(ids):
+            raise ValueError(f"{object_name(obj)}: the material must cover the entire Tet4 mesh. "
+                             "Clear the solid references to assign it to all volumes.")
+    return material_fields(obj, nonlinear=True)
 
 
 def export_materials(job, fm, ids, materials, family="Tet10", *, nonlinear=False):
@@ -109,12 +123,14 @@ def export_pressure(job, fm, ids, obj):
 
 def export_self_weight(job, obj):
     if obj.References:
-        raise ValueError(f"{obj.Label}: Tet10 self-weight applies to the whole mesh.")
+        raise ValueError(f"{obj.Label}: self-weight applies to the whole mesh.")
     direction = obj.GravityDirection
     length = direction.Length
     if not math.isfinite(length) or length <= 0:
         raise ValueError(f"{obj.Label}: gravity direction must be finite and nonzero.")
     magnitude = obj.GravityAcceleration.getValueAs("mm/s^2").Value
+    if not math.isfinite(magnitude):
+        raise ValueError(f"{obj.Label}: enter a finite gravity acceleration.")
     acceleration = job.setdefault("body_acceleration_mm_per_s2", [0.0] * 3)
     for i in range(3):
         acceleration[i] += magnitude * (direction[i] / length)

@@ -5,12 +5,15 @@
 #include "increment_state.hpp"
 #include "linear_solver.hpp"
 #include "newton_cutback.hpp"
+#include "tet10_body_force.hpp"
 #include "tet10_curved_contact.hpp"
 #include "tet10_neo_hookean_device.hpp"
 #include "tet10_results.hpp"
+#include "tet10_surface_load.hpp"
 
 #include <csignal>
 #include <iostream>
+#include <sstream>
 
 namespace tet10::neo_hookean {
 
@@ -51,6 +54,21 @@ struct Equilibrium {
   Assembly solid;
   curved_contact::Positions positions;
   std::optional<curved_contact::Evaluation> contact;
+};
+
+// Let MFEM finish the current iteration and release its Krylov vectors.
+// The caller checks the signal before using the returned correction.
+class StopOnCancel final : public mfem::IterativeSolverMonitor {
+public:
+  explicit StopOnCancel(const volatile std::sig_atomic_t &cancelled) : cancelled_(cancelled) {}
+
+  void MonitorResidual(int, mfem::real_t, const mfem::Vector &, bool) override {
+    if (cancelled_)
+      converged = true;
+  }
+
+private:
+  const volatile std::sig_atomic_t &cancelled_;
 };
 
 inline void add_forces(job_reader::json &row, const mfem::Vector &residual, const mfem::Vector &external,
@@ -117,6 +135,7 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
   };
 
   const int size = dof_count(job);
+  detail::StopOnCancel stop_on_cancel(cancelled);
   const auto fixed = prescribed_dofs(job);
   if (fixed.size() < 6)
     throw std::runtime_error("nonlinear_neo_hookean requires constraints that remove all rigid body modes");
@@ -127,6 +146,12 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
     const auto [dof, value] = nodal_value(loads[i], size, "loads[" + std::to_string(i) + "]");
     external[dof] += value;
   }
+  // Integrate on the reference configuration once. Like nodal forces, these
+  // dead loads follow the load schedule, including cutbacks and restarts.
+  const bool has_body_force = input.contains("body_acceleration_mm_per_s2");
+  auto body_force = has_body_force ? add_body_forces(job, external) : Point{};
+  const bool has_surface_load = input.contains("surface_loads");
+  auto surface_force = has_surface_load ? add_surface_forces(job, external) : Point{};
   const auto node_ids = result_node_ids(input);
   std::vector<load_steps::Curve> curves;
   const auto schedule = load_steps::schedule(input, settings, cutbacks || bounds ? &curves : nullptr);
@@ -141,6 +166,7 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
       essential.Append(dof);
   }
   std::size_t contact_evaluations = 0, normal_actions = 0, krylov_solves = 0;
+  std::size_t krylov_iterations = 0, preconditioned_solves = 0;
   std::size_t coulomb_evaluations = 0, coulomb_actions = 0;
   auto history = json::array();
   auto accepted_subincrements = json::array();
@@ -268,23 +294,63 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
             std::optional<mfem::SumOperator> total_action;
             if (result.contact && result.contact->active_points) {
               contact_action.emplace(*job.surface_contact, result.positions, working_contact,
-                                     result.contact->normal, fixed, normal_actions, coulomb_actions,
+                                     *result.contact, fixed, normal_actions, coulomb_actions,
                                      normal_assembly, coulomb_assembly);
               total_action.emplace(&bulk_action, 1.0, &*contact_action, 1.0, false, false);
             }
+            // Precondition the constrained solid at the current Newton state.
+            // The full GMRES operator still includes the active contact tangent.
+            // Set it first so MFEM keeps the smoother bound to the bulk alone.
+            // Chebyshev holds a reference to diagonal throughout the solve.
+            mfem::Vector diagonal;
+            std::optional<mfem::GSSmoother> smoother;
+            std::optional<mfem::OperatorChebyshevSmoother> chebyshev;
             auto solver = linear_solve::make_solver(linear_solve::Method::gmres);
             solver->SetOperator(total_action ? static_cast<const mfem::Operator &>(*total_action)
                                              : bulk_action);
+            if (bulk) {
+              diagonal.SetSize(size);
+              diagonal.UseDevice(true);
+              constrained_bulk->AssembleDiagonal(diagonal);
+              if (diagonal.CheckFinite() == 0 && diagonal.Min() > 0.0) {
+                // Matrix-free Jacobi scaling alone stalls on refined Tet10
+                // meshes. MFEM estimates the spectrum of the scaled tangent.
+                chebyshev.emplace(*constrained_bulk, diagonal, essential, 4);
+                solver->SetPreconditioner(*chebyshev);
+                ++preconditioned_solves;
+              }
+            } else {
+              result.solid.tangent->GetDiag(diagonal);
+              if (diagonal.Min() > 0.0) {
+                smoother.emplace(*result.solid.tangent);
+                solver->SetPreconditioner(*smoother);
+              }
+            }
+            constexpr double linear_tolerance = 1e-10;
             solver->SetMaxIter(max_linear);
-            solver->SetRelTol(1e-10);
+            solver->SetRelTol(linear_tolerance);
             solver->SetPrintLevel(-1);
+            solver->SetMonitor(stop_on_cancel);
             mfem::Vector du(size);
             du = 0.0;
             residual.Neg();
             solver->Mult(residual, du);
+            check_cancelled();
             ++krylov_solves;
-            if (!solver->GetConverged())
-              throw NewtonFailure(NewtonFailureKind::linear_solve, "Tet10 GMRES correction failed");
+            krylov_iterations += solver->GetNumIterations();
+            rows.back()["linear_iterations"] = solver->GetNumIterations();
+            if (!solver->GetConverged()) {
+              std::ostringstream message;
+              message << "Tet10 GMRES correction failed at Newton iteration " << it + 1
+                      << " (linear iterations " << solver->GetNumIterations()
+                      << ", relative residual " << solver->GetFinalNorm() / solver->GetInitialNorm()
+                      << ", target " << linear_tolerance << "). ";
+              if (result.contact && !result.contact->active_points)
+                message << "No active contact points. Check each body's restraints before contact.";
+              else
+                message << "Check the restraints and try smaller load increments.";
+              throw NewtonFailure(NewtonFailureKind::linear_solve, message.str());
+            }
             auto *correction = du.HostReadWrite();
             for (const auto &[dof, value] : fixed)
               correction[dof] = 0;
@@ -369,6 +435,14 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
     reactions.push_back({{"node", dof / 3}, {"component", dof % 3}, {"value", forces[dof]}});
   add_stress_results(job, u, result, nullptr, /*finite_strain=*/true);
   detail::add_forces(result, final.solid.residual, external, fixed, state.load_factor());
+  for (int d = 0; d < 3; ++d) {
+    body_force[d] *= state.load_factor();
+    surface_force[d] *= state.load_factor();
+  }
+  if (has_body_force)
+    result["body_force_N"] = body_force;
+  if (has_surface_load)
+    result["surface_force_N"] = surface_force;
   if (record_subincrements)
     result["accepted_subincrements"] = std::move(accepted_subincrements);
   if (final.contact) {
@@ -386,6 +460,8 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
     result["stage_backends"] = {
         {"bulk_residual", ran(bulk->residual_calls, backend)},
         {"bulk_tangent", ran(bulk->tangent_calls, backend)},
+        {"bulk_diagonal", ran(bulk->diagonal_calls, backend)},
+        {"krylov_preconditioner", ran(preconditioned_solves, backend)},
         {"deformation_validation", "cpu"}, {"stress_recovery", "cpu"},
         {"krylov_vectors", ran(krylov_solves, backend)}, {"newton_krylov_control", "cpu"},
         {"contact_search_projection", ran(contact_evaluations, "cpu")},
@@ -396,6 +472,8 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
         {"contact_anchor_transport_scatter_commit", ran(contact_evaluations, "cpu")}};
     result["stage_usage"] = {
         {"bulk_residual_evaluations", bulk->residual_calls}, {"bulk_tangent_actions", bulk->tangent_calls},
+        {"bulk_diagonal_assemblies", bulk->diagonal_calls}, {"krylov_iterations", krylov_iterations},
+        {"preconditioned_solves", preconditioned_solves},
         {"krylov_solves", krylov_solves}, {"host_contact_evaluations", contact_evaluations},
         {"host_normal_tangent_actions", normal_actions},
         {"host_coulomb_residual_batches", coulomb_evaluations}, {"host_coulomb_tangent_actions", coulomb_actions}};

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace nonlinear {
@@ -14,7 +15,7 @@ enum class NewtonFailureKind { geometry, residual, linear_solve, line_search, it
 
 class NewtonFailure : public std::runtime_error {
 public:
-  NewtonFailure(NewtonFailureKind kind, const char *message)
+  NewtonFailure(NewtonFailureKind kind, const std::string &message)
       : std::runtime_error(message), kind(kind) {}
 
   const NewtonFailureKind kind;

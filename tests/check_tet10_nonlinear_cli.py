@@ -91,6 +91,20 @@ def main(executable, directory):
     reference = read(result)
     balance, error = compare_reference(reference)
 
+    # A requested GMRES cap must remain a real limit. The CLI result and
+    # the rejection event shown in Job Control should explain the failure.
+    limited = deepcopy(job)
+    limited["solver"].update(max_linear=1, max_cutbacks=0)
+    limited_source = write(directory / "limited.job.json", limited)
+    limited_result = directory / "limited.json"
+    stdout = run(executable, directory, "limited", [limited_source, limited_result],
+                 "Tet10 GMRES correction failed")
+    rejection = next(row for line in stdout.splitlines() if line.startswith("{")
+                     if (row := json.loads(line)).get("event") == "increment_rejected")
+    assert rejection["reason"] == "linear_solve" and rejection["accepted_load_factor"] == 0
+    assert rejection["message"] == read(limited_result)["error"]
+    assert "linear iterations 1," in rejection["message"] and "relative residual" in rejection["message"]
+
     stopped, stopped_result = directory / "stopped.chk.json", directory / "stopped.json"
     partial = interrupt(executable, source, stopped_result, stopped, directory, "stopped", "increment_accepted")
     assert 2 <= partial["accepted_increments"] < 70
@@ -134,10 +148,27 @@ def main(executable, directory):
         "Tet10 Newton iteration limit reached")
     assert read(prior)["accepted_increments"] == 1 and read(prior)["load_factor"] == .25
 
+    # A pressure on the x=0 face and self-weight are integrated in the
+    # reference geometry, then scaled along with all other applied loads.
+    distributed = deepcopy(job)
+    distributed.update(loads=[], body_acceleration_mm_per_s2=[0, 0, -10000],
+                       boundary_faces=[dict(type="tri6", nodes=[0, 3, 2, 6, 9, 5], tag=5)],
+                       surface_loads=[dict(tag=5, pressure_MPa=4.0)],
+                       load_steps=[dict(increments=2, curve=[[0, 0], [1, .5]])])
+    for material in distributed["region_materials"]:
+        material["density_kg_per_m3"] = 3000
+    source = write(directory / "distributed.job.json", distributed)
+    output = directory / "distributed.json"
+    run(executable, directory, "distributed", [source, output])
+    response = read(output)
+    assert dist(response["body_force_N"], [0, 0, -5e-6]) < 1e-14
+    assert dist(response["surface_force_N"], [1, 0, 0]) < 1e-12
+    assert dist(response["support_reaction_N"], [-1, 0, 5e-6]) < 1e-8
+
     for key, value, message in [
         ("contact", {}, "nonlinear_neo_hookean does not support contact"),
-        ("body_acceleration_mm_per_s2", [0, 0, 1], "nonlinear_neo_hookean does not support body_acceleration"),
-        ("surface_loads", [], "nonlinear_neo_hookean does not support surface_loads"),
+        ("body_acceleration_mm_per_s2", [0, 0, 1], "body acceleration requires density_kg_per_m3"),
+        ("surface_loads", [dict(tag=99, pressure_MPa=1)], "unknown boundary face tag 99"),
     ]:
         variant = write(directory / f"unsupported-{key}.job.json", dict(job, **{key: value}))
         run(executable, directory, f"unsupported-{key}", [variant, directory / f"unsupported-{key}.json"], message)

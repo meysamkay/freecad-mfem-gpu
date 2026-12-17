@@ -1,36 +1,377 @@
-import sys, traceback, json
+# SPDX-License-Identifier: MIT
+"""Exercise actual menu/toolbar actions in a FreeCAD process with MFEM installed."""
+import json
+import math
+import os
+import sys
 from pathlib import Path
-import FreeCAD as App, FreeCADGui as Gui
+import traceback
+
+import FreeCAD as App
+import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-root=Path('/home/meysam/Work/freecad-mfem-gpu')
-sys.path.insert(0,str(root/'addon'))
-def test():
+
+root = Path(__file__).resolve().parents[1]
+out = Path(os.environ.get("MFEM_TEST_OUT", root / "results"))
+out.mkdir(exist_ok=True)
+report = out / "registration-report.txt"
+report.write_text("Starting FreeCAD\n")
+
+
+def settle(milliseconds=220):
+    loop = QtCore.QEventLoop()
+    QtCore.QTimer.singleShot(milliseconds, loop.quit)
+    loop.exec()
+
+
+def click_task_button(name):
+    boxes = Gui.getMainWindow().findChildren(QtWidgets.QDialogButtonBox)
+    button = next((box.button(name) for box in boxes if box.isVisible()
+                   and box.button(name) and box.button(name).isVisible()), None)
+    assert button, name
+    button.click()
+    settle()
+    assert not Gui.Control.activeDialog() and not Gui.activeDocument().getInEdit()
+
+
+def open_control(solver):
+    Gui.Selection.clearSelection()
+    Gui.Selection.addSelection(solver)
+    Gui.updateGui()
+    assert Gui.Command.get("FEM_SolverControl").isActive()
+    Gui.runCommand("FEM_SolverControl")
+    settle()
+    assert Gui.Control.activeDialog()
+    for _ in range(20):
+        panels = Gui.getMainWindow().findChildren(QtWidgets.QWidget, "MFEMSolverPanel")
+        if visible := [panel for panel in panels if panel.isVisible()]:
+            return visible[0]
+        settle(100)
+    Gui.getMainWindow().grab().save(str(out / "hidden.png"))
+    raise AssertionError(f"MFEM controls not visible in {panels}")
+
+
+def setup_from_empty(actions, doc, analysis):
+    import FemGui
+
+    FemGui.setActiveAnalysis(analysis)
+    doc.recompute()
+    settle(400)
+    Gui.updateGui()
+    actions["FEM_SolverMFEM"].trigger()
+    solver = doc.getObject("SolverMFEM")
+    assert solver in analysis.Group and not solver.Mesh, (solver, analysis.Group, actions["FEM_SolverMFEM"].isEnabled())
+    panel = open_control(solver)
+    panel.findChild(QtWidgets.QPushButton, "MFEMCheck").click()
+    log = panel.findChild(QtWidgets.QPlainTextEdit, "MFEMMessages").toPlainText()
+    assert "volume mesh" in log, log
+    panel.grab().save(str(out / "empty.png"))
+    add = panel.findChild(QtWidgets.QPushButton, "MFEMAddObject")
+    actions = {a.objectName(): a for a in add.menu().actions()}
+    assert all(Gui.Command.get(name) for name in actions)
+    actions["FEM_ConstraintFixed"].trigger()
+    settle()
+    fixed = next(o for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintFixed"))
+    assert Gui.Control.activeDialog() and Gui.activeDocument().getInEdit().Object == fixed
+    click_task_button(QtWidgets.QDialogButtonBox.Cancel)
+    if doc.getObject("ConstraintFixed"):
+        doc.removeObject("ConstraintFixed")
+    doc.removeObject(solver.Name)
+    doc.recompute()
+    Gui.Selection.clearSelection()
+
+
+def save_example(doc, active, solver, mesh, material, fixed, force, pressure, gravity, other, ccx):
+    """Produce a self-contained tutorial with no checkout or test directory settings."""
+    doc.removeObject(ccx.Name)
+    doc.removeObject(other.Name)
+    doc.Label = "MFEM cantilever"
+    active.Label = "Cantilever analysis"
+    solver.Label = "Solver MFEM"
+    solver.Device = "cpu"
+    solver.WorkingDirectory = solver.OutputDirectory = solver.LastResult = ""
+    mesh.WorkingDirectory = ""
+    mesh.Label = "Quadratic tetrahedra"
+    mesh.Shape.Label = "Beam (10 × 2 × 2 mm)"
+    material.Label = "Steel"
+    fixed.Label = "Fixed end"
+    force.Label = "Axial force"
+    pressure.Label = "End pressure"
+    gravity.Label = "Self-weight"
+    solver.LastResultObject.Label = "Displacement and stress"
+    for obj in (fixed, force, pressure, gravity):
+        obj.ViewObject.Visibility = False
+    Gui.Selection.clearSelection()
+    Gui.Selection.addSelection(solver)
+    Gui.activeDocument().toggleTreeItem(active, 2)
+    Gui.activeDocument().activeView().viewAxonometric()
+    Gui.activeDocument().activeView().fitAll()
+    doc.recompute()
+    doc.saveAs(str(out / "NativeCantileverExample.FCStd"))
+
+
+def run_standard(solver):
+    previous = solver.LastResult
+    Gui.Selection.clearSelection()
+    Gui.Selection.addSelection(solver)
+    Gui.updateGui()
+    assert Gui.Command.get("FEM_SolverRun").isActive()
+    Gui.runCommand("FEM_SolverRun")
+    assert solver.LastResult and previous != solver.LastResult, "Run Solver did not import results"
+    data = json.loads(Path(solver.LastResult).read_text())
+    assert data["status"] == "converged"
+    assert data["device"] == str(solver.Device)
+    return data
+
+
+def cancel_standard(solver):
+    # Hold the process open until the real FEM progress dialog can be cancelled.
+    from femsolver import run
+
+    gate = out / "waiting-solver"
+    gate.write_text('#!/bin/sh\ntouch "$2.started"\nexec sleep 10\n')
+    gate.chmod(0o700)
+    previous = (solver.LastResult, solver.LastResultObject)
+    solver.Executable = str(gate)
+    Gui.Selection.clearSelection()
+    Gui.Selection.addSelection(solver)
+    Gui.updateGui()
+    timer = QtCore.QTimer()
+
+    def cancel():
+        if not list((out / "runs").glob("run-*/result.json.started")):
+            return
+        for dialog in Gui.getMainWindow().findChildren(QtWidgets.QProgressDialog):
+            if dialog.isVisible() and dialog.windowTitle() == "Solver MFEM":
+                timer.stop()
+                dialog.findChild(QtWidgets.QPushButton).click()
+
+    timer.timeout.connect(cancel)
+    timer.start(40)
     try:
-        from mfem_freecad.integration import register, _extend_menu
-        register()
-        # System VTK optional NumPy overrides currently fail with KeyError float32.
-        # Disable only that optional registration in this isolated test process.
-        import vtkmodules
-        vtkmodules.MODULE_MAPPER.pop('vtkCommonCore', None)
-        Gui.activateWorkbench('FemWorkbench')
-        _extend_menu()
-        menus=[(m.title(),[(a.text(),a.objectName()) for a in m.actions()]) for m in Gui.getMainWindow().menuBar().findChildren(QtWidgets.QMenu)]
-        (root/'results/registration-menus.json').write_text(json.dumps(menus,indent=2))
-        assert any(any(n=='FEM_SolverMFEM' for t,n in actions) for title,actions in menus)
-        import ObjectsFem, FemGui
-        d=App.newDocument('RegistrationTest')
-        other=ObjectsFem.makeAnalysis(d,'Other')
-        active=ObjectsFem.makeAnalysis(d,'Active')
+        Gui.runCommand("FEM_SolverRun")
+        assert run.getMachine(solver).aborted
+        assert previous == (solver.LastResult, solver.LastResultObject)
+    finally:
+        timer.stop()
+        solver.Executable = ""
+
+
+def verify_registration():
+    assert Gui.activeWorkbench().name() == "FemWorkbench"
+    mw = Gui.getMainWindow()
+    command = "FEM_SolverMFEM"
+    menus = [m for m in mw.menuBar().findChildren(QtWidgets.QMenu)
+             if any(a.objectName() == "FEM_SolverElmer" for a in m.actions())]
+    bars = [t for t in mw.findChildren(QtWidgets.QToolBar)
+            if any(a.objectName() == "FEM_SolverElmer" for a in t.actions())]
+    assert menus and bars
+    for container in menus + bars:
+        names = [a.objectName() for a in container.actions()]
+        assert names.count(command) == 1, names
+        if container in menus:
+            assert names.index(command) == names.index("FEM_SolverElmer") + 1, names
+    actions = {a.objectName(): a for a in menus[0].actions()}
+    assert not actions[command].icon().isNull()
+    assert not Gui.Command.get(command).isActive()
+    if "BUILD_FEM_VTK_PYTHON" in App.__cmake__:
+        import vtkmodules.vtkCommonCore as vtk_core
+        assert vtk_core.vtkAOSDataArrayTemplate["float32"]
+    return actions
+
+
+def verify():
+    doc = None
+    try:
+        actions = verify_registration()
+        import ObjectsFem
+        import FemGui
+        from femmesh.gmshtools import GmshTools
+        from femtools.membertools import get_mesh_to_solve
+
+        doc = App.newDocument("NativeMFEMTest")
+        other = ObjectsFem.makeAnalysis(doc, "Other")
+        setup_from_empty(actions, doc, other)
+        active = ObjectsFem.makeAnalysis(doc, "Active")
         FemGui.setActiveAnalysis(active)
-        Gui.runCommand('FEM_SolverMFEM')
-        solver=d.getObject('SolverMFEM')
+        # A competing solver can remain in the same analysis.
+        ccx = ObjectsFem.makeSolverCalculiXCcxTools(doc)
+        active.addObject(ccx)
+        box = doc.addObject("Part::Box", "Cantilever")
+        box.Length, box.Width, box.Height = 10, 2, 2
+        mesh = ObjectsFem.makeMeshGmsh(doc)
+        mesh.Shape = box
+        mesh.ElementOrder = "1st"
+        mesh.CharacteristicLengthMax = "1 mm"
+        work = out / "gmsh"
+        work.mkdir(exist_ok=True)
+        mesh.WorkingDirectory = str(work)
+        active.addObject(mesh)
+        doc.recompute()
+        if "MFEM_GMSH" in os.environ:
+            App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/Gmsh").SetString(
+                "gmshBinaryPath", os.environ["MFEM_GMSH"])
+        GmshTools(mesh).create_mesh()
+        assert mesh.FemMesh.VolumeCount > 0
+        material = ObjectsFem.makeMaterialSolid(doc)
+        material.Material = {"Name": "Steel", "YoungsModulus": "210 GPa",
+                             "PoissonRatio": "0.3", "Density": "7850 kg/m^3"}
+        fixed = ObjectsFem.makeConstraintFixed(doc)
+        fixed.References = [(box, ["Face1"])]
+        force = ObjectsFem.makeConstraintForce(doc)
+        force.References = [(box, ["Face2"])]
+        force.Force = "10 N"
+        for item in (material, fixed, force):
+            active.addObject(item)
+        doc.recompute()
+        Gui.updateGui()
+        assert Gui.Command.get("FEM_SolverMFEM").isActive()
+        menu = next(m for m in Gui.getMainWindow().menuBar().findChildren(QtWidgets.QMenu)
+                    if actions["FEM_SolverMFEM"] in m.actions())
+        menu.popup(Gui.getMainWindow().mapToGlobal(QtCore.QPoint(320, 35)))
+        menu.setActiveAction(actions["FEM_SolverMFEM"])
+        settle()
+        menu.grab().save(str(out / "solver-menu.png"))
+        menu.close()
+        actions["FEM_SolverMFEM"].trigger()
+        solver = doc.getObject("SolverMFEM")
         assert solver in active.Group and solver not in other.Group
-        Gui.activeDocument().setEdit(solver.Name)
-        assert Gui.Control.activeDialog()
-        Gui.activeDocument().resetEdit()
-        App.closeDocument(d.Name)
-        (root/'results/registration-report.txt').write_text('PASS: native solver menu, active analysis, standard edit control')
+        assert Gui.Selection.getSelection() == [solver]
+        assert solver.Mesh == mesh and not solver.UseFallbackMaterial
+        assert not solver.Executable
+        solver.Device = os.environ.get("MFEM_TEST_DEVICE", "cpu")
+        solver.WorkingDirectory = str(out / "runs")
+        panel = open_control(solver)
+        assert "Steel" in panel.findChild(QtWidgets.QLabel, "MFEMMaterial").text()
+        assert "10 N" in panel.findChild(QtWidgets.QLabel, "MFEMLoads").text()
+        panel.findChild(QtWidgets.QPushButton, "MFEMCheck").click()
+        assert "Model check passed" in panel.findChild(QtWidgets.QPlainTextEdit, "MFEMMessages").toPlainText()
+        settle()
+        mw = Gui.getMainWindow()
+        mw.grab().save(str(out / "panel.png"))
+        panel.grab().save(str(out / "controls.png"))
+        click_task_button(QtWidgets.QDialogButtonBox.Ok)
+        report.write_text("Running standard FEM_SolverRun\n")
+        data = run_standard(solver)
+        assert math.dist(data["support_reaction_N"], [-10, 0, 0]) < 1e-5
+        assert solver.Results == [solver.LastResultObject]
+        assert solver.LastResultObject in active.Group and not ccx.Results
+        assert len(solver.LastResultObject.DisplacementLengths) == mesh.FemMesh.NodeCount
+        assert solver.LastResultObject.Mesh not in active.Group
+        assert get_mesh_to_solve(active) == (mesh, "")
+        report.write_text("Cancelling a standard FEM run\n")
+        cancel_standard(solver)
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+        Gui.updateGui()
+        mw.grab().save(str(out / "native-result.png"))
+        doc.saveAs(str(out / "NativeCantilever.FCStd"))
+        mesh.ElementOrder = "2nd"
+        mesh.SecondOrderLinear = False
+        doc.recompute()
+        GmshTools(mesh).create_mesh()
+        pressure = ObjectsFem.makeConstraintPressure(doc)
+        pressure.References, pressure.Pressure = force.References, "0.5 MPa"
+        gravity = ObjectsFem.makeConstraintSelfWeight(doc)
+        gravity.GravityAcceleration = "10 m/s^2"
+        active.addObject(pressure)
+        active.addObject(gravity)
+        doc.recompute()
+        report.write_text("Running second-order Gmsh mesh with force, pressure and self-weight\n")
+        second = run_standard(solver)
+        assert second["element_type"] == "tet10"
+        assert math.dist(second["support_reaction_N"], [-8, 0, 0.00314]) < 1e-5, second["support_reaction_N"]
+        assert get_mesh_to_solve(active) == (mesh, "")
+        assert len(solver.LastResultObject.vonMises) == mesh.FemMesh.NodeCount
+        assert solver.Results == [solver.LastResultObject]
+        doc.saveAs(str(out / "QuadraticCantilever.FCStd"))
+        save_example(doc, active, solver, mesh, material, fixed, force, pressure, gravity, other, ccx)
+        report.write_text("Testing save, reopen and task panel solve\n")
+        App.closeDocument(doc.Name)
+        settle()
+        doc = App.openDocument(str(out / "QuadraticCantilever.FCStd"))
+        settle(500)
+        solver = doc.SolverMFEM
+        active = doc.Active
+        FemGui.setActiveAnalysis(active)
+        assert not solver.UseFallbackMaterial
+        assert len(solver.LastResultObject.vonMises) == solver.Mesh.FemMesh.NodeCount
+        panel = open_control(solver)
+        assert panel.findChild(QtWidgets.QPushButton, "MFEMViewResult").isEnabled()
+        panel.grab().save(str(out / "quadratic-controls.png"))
+        previous = solver.LastResult
+        prefs = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/General")
+        keep_before = prefs.GetBool("KeepResultsOnReRun", False)
+        prefs.SetBool("KeepResultsOnReRun", True)
+        panel.findChild(QtWidgets.QPushButton, "MFEMSolve").click()
+        for _ in range(150):
+            settle(100)
+            if solver.LastResult != previous:
+                break
+        if solver.LastResult == previous:
+            raise AssertionError(panel.findChild(QtWidgets.QPlainTextEdit, "MFEMMessages").toPlainText())
+        settle(500)
+        edit = Gui.activeDocument().getInEdit()
+        assert edit and edit.Object == solver.LastResultObject, edit
+        assert len(solver.Results) == 2
+        prefs.SetBool("KeepResultsOnReRun", keep_before)
+        assert mw.findChild(QtWidgets.QRadioButton, "rb_abs_displacement").isChecked()
+        mw.grab().save(str(out / "result-controls.png"))
+        click_task_button(QtWidgets.QDialogButtonBox.Close)
+        assert get_mesh_to_solve(active) == (solver.Mesh, "")
+        backend = solver.Device
+        App.closeDocument(doc.Name)
+        settle()
+        doc = App.openDocument(os.environ.get("MFEM_TEST_EXAMPLE", str(out / "NativeCantileverExample.FCStd")))
+        settle(400)
+        solver = doc.SolverMFEM
+        assert not solver.Executable and not solver.WorkingDirectory and not solver.LastResult
+        assert solver.LastResultObject and solver.Results == [solver.LastResultObject]
+        solver.ViewObject.Proxy.doubleClicked(solver.ViewObject)
+        settle(400)
+        assert Gui.activeDocument().getInEdit().Object == solver
+        assert FemGui.getActiveAnalysis() == doc.Active
+        panel = next(p for p in mw.findChildren(QtWidgets.QWidget, "MFEMSolverPanel") if p.isVisible())
+        panel.findChild(QtWidgets.QPushButton, "MFEMCheck").click()
+        assert "Model check passed" in panel.findChild(QtWidgets.QPlainTextEdit, "MFEMMessages").toPlainText()
+        settle()
+        panel.grab().save(str(out / "example-controls.png"))
+        click_task_button(QtWidgets.QDialogButtonBox.Cancel)
+        demo = run_standard(solver)
+        assert math.dist(demo["support_reaction_N"], [-8, 0, .00314]) < 1e-5
+        App.closeDocument(doc.Name)
+        doc = None
+        sys.path.append(str(root / "tests"))
+        from native_contact_gui import verify_contact
+        report.write_text("Checking the native Contact dialog and the saved contact model\n")
+        verify_contact(out, settle, open_control, click_task_button, run_standard, backend)
+        report.write_text(f"PASS FreeCAD {'.'.join(App.Version()[:3])} {backend} FEM workbench, "
+                          f"menu, toolbar, Job Control, Run Solver, cancel, reopen, native loads, Tet10 contact and results. "
+                          f"Tet4 reaction in N {data['support_reaction_N']}. "
+                          f"Tet10 reaction in N {second['support_reaction_N']}.\n")
     except Exception:
-        (root/'results/registration-report.txt').write_text(traceback.format_exc())
-    QtCore.QTimer.singleShot(100,Gui.getMainWindow().close)
-QtCore.QTimer.singleShot(1500,test)
+        report.write_text(traceback.format_exc())
+    finally:
+        if "keep_before" in locals():
+            prefs.SetBool("KeepResultsOnReRun", keep_before)
+        if doc:
+            if Gui.activeDocument().getInEdit():
+                Gui.activeDocument().resetEdit()
+            App.closeDocument(doc.Name)
+        QtCore.QTimer.singleShot(200, Gui.getMainWindow().close)
+
+
+def start():
+    try:
+        assert Gui.Command.get("FEM_SolverMFEM"), "Install the MFEM add-on in this profile first."
+        Gui.activateWorkbench("FemWorkbench")
+        Gui.activateWorkbench("PartWorkbench")
+        Gui.activateWorkbench("FemWorkbench")
+    except Exception:
+        report.write_text(traceback.format_exc())
+        QtCore.QTimer.singleShot(100, Gui.getMainWindow().close)
+    else:
+        QtCore.QTimer.singleShot(400, verify)
+
+
+QtCore.QTimer.singleShot(1000, start)

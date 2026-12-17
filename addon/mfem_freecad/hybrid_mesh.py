@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""FreeCAD linear hexahedron, prism and pyramid connectivity and face quadrature."""
+"""FreeCAD linear hexahedron, prism and pyramid connectivity."""
 
 import math
-from collections import Counter
 
 TYPES = {8: "hex8", 6: "wedge6", 5: "pyramid5"}
 ORIENTATION = {
@@ -42,36 +41,3 @@ def export_geometry(fm):
     if used != rows.keys():
         raise ValueError("Mesh contains unused nodes. Export a volume mesh without orphan nodes.")
     return ids, nodes, elements
-
-
-def surface_weights(nodes, elements, selections):
-    import FreeCAD as App
-
-    faces = [tuple(element["nodes"][slot] for slot in local)
-             for element in elements for local in FACES[element["type"]]]
-    owners = Counter(frozenset(face) for face in faces)
-    weights = {}
-    gauss = ((1 - 1 / math.sqrt(3)) / 2, (1 + 1 / math.sqrt(3)) / 2)
-    for face in faces:
-        key = frozenset(face)
-        if owners[key] != 1 or not any(key <= selected for selected in selections):
-            continue
-        xyz = [App.Vector(*nodes[i]) for i in face]
-        if len(face) == 3:
-            a, b, c = xyz
-            local_weights = [(b - a).cross(c - a).Length / 6] * 3
-        else:
-            a, b, c, d = xyz
-            local_weights = [0.0] * 4
-            for r in gauss:
-                for s in gauss:
-                    dr = (b - a) * (1 - s) + (c - d) * s
-                    ds = (d - a) * (1 - r) + (c - b) * r
-                    scale = dr.cross(ds).Length / 4
-                    for i, shape in enumerate(((1 - r) * (1 - s), r * (1 - s), r * s, (1 - r) * s)):
-                        local_weights[i] += scale * shape
-        for i, w in zip(face, local_weights):
-            weights[i] = weights.get(i, 0.0) + w
-    if not weights or sum(weights.values()) <= 0:
-        raise ValueError("Select a complete exterior Tri3 or Quad4 mesh face for the load.")
-    return weights
