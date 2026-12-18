@@ -1040,6 +1040,11 @@ class SolverPanel:
                 kind = "Tri6" if self.family == "Tet10" else "Tri3"
                 self.log.appendPlainText(f"{label} uses {counts[pair['slave']]} slave and "
                                          f"{counts[pair['master']]} master {kind} facets.")
+        if counts and job["loads"] and not any(dof["value"] for dof in job["dirichlet"]):
+            self.log.appendPlainText(
+                "For compression, point the force toward the opposing face. "
+                "Use displacement guides to prevent unwanted sliding and rotation."
+            )
 
     def start(self):
         if self.running or not self.document_is_current():
@@ -1214,6 +1219,18 @@ class SolverPanel:
             fields = ("Displacement and averaged Cauchy stress"
                       if result.get("nodal_cauchy_stress_MPa") else "Displacement")
             peak = max(self.result_object.DisplacementLengths, default=0)
+            for row in result.get("history", []):
+                for seed in row.get("contact_predictor", []):
+                    self.log.appendPlainText(
+                        f"{seed['id']} used a force-based starting estimate. "
+                        f"Initial gap {seed['gap_mm']:.5g} mm. Travel includes this gap."
+                    )
+                    if seed["free_in_plane"]:
+                        self.log.appendPlainText(
+                            "Sliding and rotation about the contact normal are unrestrained. "
+                            "The solver limited these motions during Newton corrections. "
+                            "Add guides if their values matter."
+                        )
             self.log.appendPlainText(f"Converged. {fields} imported.\nMaximum displacement {peak:.5g} mm.")
         except Exception as e:
             if self.form_alive:

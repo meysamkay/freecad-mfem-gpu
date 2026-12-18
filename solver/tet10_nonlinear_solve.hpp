@@ -2,6 +2,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "force_contact_start.hpp"
 #include "increment_state.hpp"
 #include "linear_solver.hpp"
 #include "newton_cutback.hpp"
@@ -153,6 +154,8 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
   const bool has_surface_load = input.contains("surface_loads");
   auto surface_force = has_surface_load ? add_surface_forces(job, external) : Point{};
   const auto node_ids = result_node_ids(input);
+  const auto contact_start = force_contact::prepare(
+      job, external, [&](int dof) { return fixed.count(dof) != 0; });
   std::vector<load_steps::Curve> curves;
   const auto schedule = load_steps::schedule(input, settings, cutbacks || bounds ? &curves : nullptr);
   const int steps = static_cast<int>(schedule.size());
@@ -247,6 +250,7 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
           auto *values = u.HostReadWrite();
           for (const auto &[dof, value] : fixed)
             values[dof] = factor * value;
+          const auto seeds = contact_start.predict(factor, u);
           double tolerance = absolute;
           for (int it = 0; it <= max_newton; ++it) {
             auto result = evaluate(u, true, factor, working_contact);
@@ -262,6 +266,8 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
             rows.push_back({{"step", step}, {"steps", steps}, {"iteration", it}, {"residual_N", norm},
                             {"min_J", result.solid.min_J}, {"load_step", increment.load_step},
                             {"increment", increment.increment}, {"step_fraction", fraction}, {"load_factor", factor}});
+            if (it == 0 && !seeds.empty())
+              rows.back()["contact_predictor"] = seeds;
             if (norm <= tolerance) {
               detail::add_forces(rows.back(), result.solid.residual, external, fixed, factor);
               if (result.contact) {
@@ -306,8 +312,10 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
             std::optional<mfem::GSSmoother> smoother;
             std::optional<mfem::OperatorChebyshevSmoother> chebyshev;
             auto solver = linear_solve::make_solver(linear_solve::Method::gmres);
-            solver->SetOperator(total_action ? static_cast<const mfem::Operator &>(*total_action)
-                                             : bulk_action);
+            force_contact::Correction correction_action(
+                total_action ? static_cast<const mfem::Operator &>(*total_action) : bulk_action,
+                contact_start);
+            solver->SetOperator(correction_action);
             if (bulk) {
               diagonal.SetSize(size);
               diagonal.UseDevice(true);
@@ -346,9 +354,10 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
                       << ", relative residual " << solver->GetFinalNorm() / solver->GetInitialNorm()
                       << ", target " << linear_tolerance << "). ";
               if (result.contact && !result.contact->active_points)
-                message << "No active contact points. Check each body's restraints before contact.";
+                message << "No active contact points. Check that the force pushes the faces together, "
+                           "the gap is within search distance and each body has enough support.";
               else
-                message << "Check the restraints and try smaller load increments.";
+                message << "Check the restraints and try smaller load increments." << contact_start.guidance();
               throw NewtonFailure(NewtonFailureKind::linear_solve, message.str());
             }
             auto *correction = du.HostReadWrite();
@@ -375,9 +384,11 @@ inline job_reader::json solve_nonlinear(const job_reader::Job &job, const volati
               }
             }
             if (!reduced)
-              throw NewtonFailure(NewtonFailureKind::line_search, "Tet10 Newton line search failed");
+              throw NewtonFailure(NewtonFailureKind::line_search,
+                                  "Tet10 Newton line search failed." + contact_start.guidance());
           }
-          throw NewtonFailure(NewtonFailureKind::iteration_limit, "Tet10 Newton iteration limit reached");
+          throw NewtonFailure(NewtonFailureKind::iteration_limit,
+                              "Tet10 Newton iteration limit reached." + contact_start.guidance());
         } catch (const NewtonFailure &failure) {
           event("increment_rejected", fraction, factor, &failure);
           throw;

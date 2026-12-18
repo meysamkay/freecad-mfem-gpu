@@ -177,8 +177,9 @@ the forces on the two 1 mm² faces should be approximately +9.57 N and
    touching faces turn off **Coherence Mesh** in Gmsh or **Glue** in
    Netgen and remesh. Both faces need independent mesh nodes.
 2. Add the solid material, supports and loads or prescribed displacement.
-   Restrain rigid motion of each body before the gap closes. An open
-   contact cannot support a free body. Hide the mesh to select CAD faces.
+   Hide the mesh to select CAD faces. Provide supports for each body's
+   possible rigid motions. For compression across a gap, follow the
+   force-controlled example below.
 3. Open **Solver MFEM → Add FEM object… → Contact…**. This opens the
    built-in FEM editor. Select the slave face or faces and click **Add**
    in the slave list. Select one opposing face and click **Add** in the
@@ -207,6 +208,40 @@ Self-contact, welded interfaces, hard or exponential behavior, thermal
 contact, adjustment and contact on brick, wedge or pyramid elements are
 outside this workflow. Keep the optional legacy rigid-plane and
 small-sliding definitions in separate analyses.
+
+### Compress the blocks with a force
+
+In a copy of the two-block example, keep the base fixed and leave the
+built-in **Contact**, material and mesh in place.
+
+1. Remove the prescribed top displacement. On the punch's X-facing side
+   (`Face2`), add **Displacement** with only X fixed at zero. Leave Y and Z
+   free. On the Y-facing side (`Face3`), use a second **Displacement** with
+   only Y fixed at zero. These guides prevent sliding and rotation while
+   allowing the punch to move vertically.
+2. Add a built-in **Force** of 10 N on the top (`Face6`). Check the
+   arrows and use **Reverse direction** if needed to point down toward
+   the base. Leave Z free on the punch.
+3. In **Solver MFEM**, keep two load steps and run on CPU or CUDA. Check
+   that the axial contact force reaches 5 N and then 10 N. At full load
+   the support reaction is +10 N along Z. The top travels about 0.03090 mm,
+   including the 0.01 mm gap, compression of both blocks and about 0.001 mm
+   of penalty penetration.
+
+An open gap provides no stiffness against a force. For one opposing pair
+of overlapping, parallel planar faces within search distance, MFEM can
+start the first iteration with the loaded body just in contact. This
+requires a supported opposing body, free travel along the normal and
+zero prescribed movements. Job Control reports the initial gap when it
+uses this estimate. The model geometry, supports and force stay unchanged.
+
+A centered normal force on a completely free, frictionless punch can
+still leave sideways position and rotation undetermined. MFEM limits
+these motions during corrections and checks force balance on every free
+degree of freedom. With nonmatching meshes, off-center forces or lateral
+loads, supply the physical guides needed for equilibrium. For curved or
+competing interfaces, provide restraints or use prescribed motion to
+establish contact.
 
 ## 8. Optional rigid-plane contact
 
@@ -288,6 +323,6 @@ and history.
 | Missing or conflicting boundary nodes | Remesh, reselect the changed geometry and check for overlapping prescriptions. |
 | Executable missing | Clear the override in Advanced settings and install the matching runtime. For a checkout, verify the build completed. |
 | CUDA error | Check the device and runtime. Choose CPU explicitly to run on the processor. |
-| Tet10 GMRES correction failed | For a refined contact mesh, check that **Solver executable** points to the updated solver or clear it to use the installed build. If no contact points are active, check that each body is restrained before the gap closes. The error reports the linear residual and iteration count. |
+| Tet10 GMRES correction failed | Check that **Solver executable** points to the updated solver or clear it to use the installed build. If no points are active, check force direction, face overlap, gap and supports. For a sliding punch, see [force-controlled compression](#compress-the-blocks-with-a-force). |
 | Newton or linear solve failure | Check constraints, units, mesh quality and loads. For nonlinear solves try smaller load increments. Review the run log. |
 | Results visible after a failed run | The displayed result is the last accepted one. Check the solver's Last Result path and the latest run log. |

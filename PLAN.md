@@ -1,5 +1,44 @@
 # Implementation plan
 
+## Resume checkpoint for force-controlled contact · 2026-12-18
+
+Reproduced the reported 0.202039 GMRES residual on the original 3,160-node
+Tet10 job. The native force exported as −10 N along Z. The open 0.01 mm
+gap left the punch with no stiffness against that force. The new shared
+Tet4 and Tet10 starting estimate translates the loaded solid into contact
+on eligible planar pairs. It leaves the reference geometry, force, supports,
+GMRES limit and tolerances unchanged. For a completely free punch under
+balanced normal loading the Newton correction can limit the two tangential
+translations and spin. The full physical residual must still converge.
+
+Both CPU and CUDA checkout binaries are rebuilt. The installed workbench
+points to this checkout. The separate CPU and SM86 CUDA package is in
+`dist/fem-force-6knHHR/MFEM-Solid-0.1.0-cuda`. It uses the original
+portable examples. Preserve the user's customized documents and backups
+in `examples`. The original NativeContact.FCStd checksum still matches.
+
+The evidence directory is `results/force-contact-XiJQgB`. Its
+`verify-XJ40bd` subdirectory contains the four reopened, solved copies
+named `NativeForceContact-{guided,free}-{cpu,cuda}.FCStd`, a GUI report
+and `force-balance.csv` with the eight accepted increments.
+The exported jobs match the failed inputs. Both increments converged, with
+5 N and 10 N axial contact force, a final 10 N support reaction, 0.0309000025 mm
+maximum travel and 0.001 mm penetration. Peak GMRES counts were 292/280
+for guided CPU/CUDA and 376/333 for free CPU/CUDA. The packaged binaries
+also solved all four jobs and restored displacement and history exactly
+from checkpoints.
+
+The core CUDA checks, CPU and CUDA FEM model suite, packaged FreeCAD
+registration and CalculiX comparison passed. The force regression in
+`tests/check_force_contact.py` also checks a loaded master along X,
+reversed loading, disjoint faces, excessive separation and an unsupported
+side load. See section 7 of `docs/USER_GUIDE.md` for guide placement.
+Prefer physical X/Y guides with Z free for vertical compression.
+Completely unguided frictionless bodies can still fail on nonmatching
+meshes. The solver rejects unresolved force imbalance. If extending this
+case, use `smallfree-cpu.json` and `zerofree-cpu.json` in the evidence
+directory and retain the original force balance checks.
+
 ## Resume checkpoint for CUDA Tet10 convergence · 2026-12-17
 
 Reproduced the two original CUDA GMRES failures on the 3,160-node and

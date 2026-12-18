@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include "checkpoint.hpp"
+#include "force_contact_start.hpp"
 #include "increment_state.hpp"
 #include "job_reader.hpp"
 #include "linear_solver.hpp"
@@ -637,6 +638,9 @@ int main(int argc, char **argv) {
         s.contact_pair.diagnostics(state.displacement(), s.coords);
       hist = std::move(restored.at("history"));
     }
+    const auto *constrained = s.fixed.HostRead();
+    const auto contact_start = force_contact::prepare(
+        job, s.force, [&](int dof) { return constrained[dof] != 0; });
     while (state.accepted_increments() < steps) {
       const int step = state.accepted_increments() + 1;
       const auto &increment = schedule[step - 1];
@@ -664,6 +668,7 @@ int main(int argc, char **argv) {
           increment_history.clear();
           require(!cancelled, "Cancelled");
           s.prescribe(u, trial_factor);
+          const auto seeds = contact_start.predict(trial_factor, u);
           s.cache(u);
           if (!(s.minJ() > 1e-8))
             throw NewtonFailure(NewtonFailureKind::geometry,
@@ -673,7 +678,8 @@ int main(int argc, char **argv) {
           const auto solve_correction = [&](double linear_absolute_tolerance) {
             std::optional<Jacobi> pre;
             auto solver = linear_solve::make_solver(method);
-            solver->SetOperator(s);
+            force_contact::Correction correction_action(s, contact_start);
+            solver->SetOperator(correction_action);
             if (use_jacobi)
               solver->SetPreconditioner(pre.emplace(s));
             constexpr double linear_relative_tolerance = 1e-9;
@@ -689,7 +695,7 @@ int main(int argc, char **argv) {
             bool converged = solver->GetConverged();
             if (converged && !use_jacobi) {
               // Check the true residual of A du = -r after the Krylov recurrence.
-              s.Mult(du, rr);
+              correction_action.Mult(du, rr);
               rr += r;
               const double threshold =
                   std::max(linear_absolute_tolerance, linear_relative_tolerance * r.Norml2());
@@ -697,7 +703,8 @@ int main(int argc, char **argv) {
             }
             if (!converged)
               throw NewtonFailure(NewtonFailureKind::linear_solve,
-                                  "Linear solve failed; check rigid modes, mesh, penalty or use smaller increments");
+                                  "Linear solve failed; check rigid modes, mesh, penalty or use smaller increments" +
+                                      contact_start.guidance());
           };
           bool done = false;
           for (int it = 0; it <= maxit; it++) {
@@ -708,6 +715,8 @@ int main(int argc, char **argv) {
                       {"iteration", it},
                       {"residual_N", norm},
                       {"min_J", s.minJ()}};
+            if (it == 0 && !seeds.empty())
+              h["contact_predictor"] = seeds;
             if (explicit_steps) {
               h["load_step"] = increment.load_step;
               h["increment"] = increment.increment;

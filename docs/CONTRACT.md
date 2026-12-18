@@ -110,6 +110,31 @@ pair in input order. Records describe the last accepted configuration.
 The [multi-pair reader fixture](../tests/fixtures/multi_pair_contact_v2.json)
 defines two interfaces across three Tet10 bodies.
 
+## Force-controlled initial contact
+
+For Tet4 and nonlinear Tet10 surface pairs, the solver can initialize an
+unloaded trial state under a compressive resultant. The loaded connected
+solid must have a single interface and be free to translate along its
+outward normal toward a supported solid. The opposing surfaces must be
+planar, overlap and lie within the search distance. Prescribed movements,
+self-contact and nonzero gap offsets disable this estimate. Both slave
+and master can be the moving side.
+
+The initial translation is the reference gap plus the trial normal
+force divided by penalty stiffness and projected overlap area. The
+penetration estimate is capped at 1% of the square root of this area.
+Only the trial displacement changes. The first history row of a seeded
+attempt records `contact_predictor`, an array of objects containing
+`id`, `gap_mm`, `approach_mm`, `normal_load_N` and `free_in_plane`.
+
+When `free_in_plane` is true, a fully unrestrained frictionless solid
+carries a normal resultant with zero torque about the normal. A rank-three
+term in the correction operator limits mean tangential translation and
+spin about the normal. Those motions have no prescribed physical value.
+The line search, force convergence test and reactions use the original
+physical residual. No guide force enters the result. Unbalanced loads
+still require appropriate supports.
+
 ## Nonlinear Tet10 linear solves
 
 Each Newton correction uses GMRES with a relative linear tolerance of

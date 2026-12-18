@@ -16,6 +16,7 @@ mkdir "$out/hex-order" "$out/increments" "$out/lifecycle"
 
 python tests/check_native_workflow.py "$@"
 python tests/check_native_contact.py "$@"
+python tests/check_force_contact.py "$@"
 python tests/check_tet10_curved_contact_cli.py "$solver" "$out/curved"
 python tests/check_contact_interfaces.py "$solver" "$out/interfaces" cpu
 if [[ " $* " == *" cuda "* ]]; then
